@@ -1,0 +1,4 @@
+pysdl2
+pysdl2-dll
+vgamepad
+hidapi

@@ -1,0 +1,15 @@
+name: build-exe
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt pyinstaller
+      - run: pyinstaller --onefile --name HIDFuser --collect-all sdl2 --collect-all vgamepad --collect-all hid run.py
+      - uses: actions/upload-artifact@v4
+        with: { name: HIDFuser-exe, path: dist/HIDFuser.exe }
