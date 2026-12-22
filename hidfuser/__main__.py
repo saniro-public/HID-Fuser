@@ -18,7 +18,10 @@ def main():
         import hid; t("hid")
         import sdl2; t("sdl2")
         sources.init(); t("sdl init")
-        import vgamepad; t("vgamepad")
+        try:
+            import vgamepad; t("vgamepad")
+        except RuntimeError as e:   # expected on CI: no ViGEmBus driver installed
+            t("vgamepad import reached driver check: %s" % e)
         open("selftest.txt", "w").write("OK %d devices" % len(sources.list_devices()))
         return
     if sys.platform == "win32" and a.cmd not in ("list",):
