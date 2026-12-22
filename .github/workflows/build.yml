@@ -17,6 +17,7 @@ jobs:
           curl -L -o drivers/ViGEmBus_Setup.exe https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe
           curl -L -o drivers/HidHide_Setup.exe https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe
       - run: pip install -r requirements.txt pyinstaller
+        env: { VGAMEPAD_SKIP_VIGEMBUS_INSTALL: "true" }
       - run: pyinstaller --onefile --uac-admin --name HIDFuser --add-data "drivers;drivers" --collect-all sdl2 --collect-all vgamepad --collect-all hid run.py
       - uses: actions/upload-artifact@v4
         with: { name: HIDFuser-exe, path: dist/HIDFuser.exe }
