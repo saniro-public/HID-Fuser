@@ -1,17 +1,51 @@
-"""Bundled driver bootstrap: silently installs ViGEmBus + HidHide on launch (needs admin/UAC)
-and hides the physical devices from other apps while the fuser runs."""
-import ctypes, json, os, subprocess, sys
+"""Driver bootstrap and direct Win32 HidHide + SetupAPI integration.
 
-HH_DIR = r"C:\Program Files\Nefarius Software Solutions\HidHide\x64"
-HH_CLI = os.path.join(HH_DIR, "HidHideCLI.exe")
+- HIDMaestro installs its own user-mode UMDF2 virtual-HID driver automatically via HmBridge.dll.
+- HidHide is installed silently on first run (if missing) from the bundled HidHide_Setup.exe,
+  and controlled directly via \\\\.\\HidHide IOCTLs + SetupAPI so physical devices are hidden
+  from Steam/games while virtual HIDMaestro outputs (even with identical VID:PID!) stay visible.
+"""
+import ctypes
+from ctypes import wintypes
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+HH_CLI = r"C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe"
+STATE_FILE = os.path.join(tempfile.gettempdir(), "HIDFuser_hidhide_state.json")
+
+# HidHide IOCTL codes: CTL_CODE(0x8001, fn, METHOD_BUFFERED=0, FILE_READ_DATA=1)
+IOCTL_GET_WHITELIST = 0x80016000
+IOCTL_SET_WHITELIST = 0x80016004
+IOCTL_GET_BLACKLIST = 0x80016008
+IOCTL_SET_BLACKLIST = 0x8001600C
+IOCTL_GET_ACTIVE    = 0x80016010
+IOCTL_SET_ACTIVE    = 0x80016014
+
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+FILE_SHARE_READ = 0x00000001
+FILE_SHARE_WRITE = 0x00000002
+OPEN_EXISTING = 3
+FILE_ATTRIBUTE_NORMAL = 0x80
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+DIGCF_PRESENT = 0x00000002
+DIGCF_ALLCLASSES = 0x00000004
+SPDRP_HARDWAREID = 0x00000001
+SPDRP_CLASS = 0x00000007
 
 
-def _res(name):
-    base = getattr(sys, "_MEIPASS", os.path.join(os.path.dirname(__file__), ".."))
-    return os.path.join(base, "drivers", name)
+def resource_path(*parts):
+    base = getattr(sys, "_MEIPASS", os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+    return os.path.join(base, *parts)
 
 
 def is_admin():
+    if sys.platform != "win32":
+        return False
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
@@ -19,7 +53,8 @@ def is_admin():
 
 
 def relaunch_as_admin():
-    """Re-run this program elevated (UAC prompt) and exit the current process."""
+    if sys.platform != "win32":
+        return
     if getattr(sys, "frozen", False):
         exe, args = sys.executable, " ".join('"%s"' % a for a in sys.argv[1:])
     else:
@@ -28,64 +63,376 @@ def relaunch_as_admin():
     sys.exit(0)
 
 
-def _service_exists(name):
-    return subprocess.run(["sc", "query", name], capture_output=True).returncode == 0
-
-
-def _run(path):
-    subprocess.run([path, "/qn", "/norestart"], check=False)
+def _hidhide_installed():
+    if sys.platform != "win32":
+        return False
+    if os.path.exists(HH_CLI):
+        return True
+    return subprocess.run(["sc", "query", "HidHide"], capture_output=True).returncode == 0
 
 
 def ensure_drivers(log=print):
-    need_vigem = not _service_exists("ViGEmBus")
-    need_hh = not os.path.exists(HH_CLI)
-    if not (need_vigem or need_hh):
+    """Ensure HidHide is installed (HIDMaestro driver is deployed automatically by HmBridge)."""
+    if sys.platform != "win32":
+        return False
+    recover_orphan_hiding()
+    need_hh = not _hidhide_installed()
+    if not need_hh:
         return False
     if not is_admin():
         relaunch_as_admin()
-    if need_vigem:
-        log("Installing ViGEmBus (bundled)...")
-        _run(_res("ViGEmBus_Setup.exe"))
-    if need_hh:
+    installer = resource_path("drivers", "HidHide_Setup.exe")
+    if os.path.exists(installer):
         log("Installing HidHide (bundled)...")
-        _run(_res("HidHide_Setup.exe"))
-    return need_hh  # HidHide may want a reboot before first use
+        subprocess.run([installer, "/qn", "/norestart"], check=False)
+        return True
+    return False
 
 
-def _cli(*args):
-    return subprocess.run([HH_CLI, *args], capture_output=True, text=True)
+# ── SetupAPI HID device enumeration (distinguishes physical vs virtual HIDMaestro/ViGEm) ──
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _SP_DEVINFO_DATA(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("ClassGuid", _GUID),
+        ("DevInst", wintypes.DWORD),
+        ("Reserved", ctypes.c_size_t),
+    ]
+
+
+def _parse_wide_multi(raw_bytes):
+    if not raw_bytes:
+        return []
+    count = len(raw_bytes) // 2
+    chars = ctypes.cast(raw_bytes, ctypes.POINTER(ctypes.c_wchar * count)).contents[:]
+    text = "".join(chars)
+    return [s for s in text.split("\x00") if s]
+
+
+def _encode_wide_multi(items):
+    joined = "\x00".join(items) + "\x00\x00" if items else "\x00"
+    return joined.encode("utf-16-le")
+
+
+def enumerate_hid_devnodes():
+    """Return list of dicts: {instance_id, path_token, hardware_ids, is_virtual} for present HIDClass nodes."""
+    if sys.platform != "win32":
+        return []
+    setupapi = ctypes.windll.setupapi
+    setupapi.SetupDiGetClassDevsW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, wintypes.HWND, wintypes.DWORD]
+    setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+    setupapi.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_SP_DEVINFO_DATA)]
+    setupapi.SetupDiEnumDeviceInfo.restype = wintypes.BOOL
+    setupapi.SetupDiGetDeviceInstanceIdW.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(_SP_DEVINFO_DATA),
+        wintypes.LPWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    setupapi.SetupDiGetDeviceInstanceIdW.restype = wintypes.BOOL
+    setupapi.SetupDiGetDeviceRegistryPropertyW.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(_SP_DEVINFO_DATA),
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    setupapi.SetupDiGetDeviceRegistryPropertyW.restype = wintypes.BOOL
+    setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+    setupapi.SetupDiDestroyDeviceInfoList.restype = wintypes.BOOL
+
+    hdev = setupapi.SetupDiGetClassDevsW(None, None, None, DIGCF_PRESENT | DIGCF_ALLCLASSES)
+    if not hdev or hdev == INVALID_HANDLE_VALUE:
+        return []
+
+    out = []
+    try:
+        idx = 0
+        id_buf = ctypes.create_unicode_buffer(512)
+        prop_buf = (ctypes.c_ubyte * 2048)()
+        while True:
+            info = _SP_DEVINFO_DATA()
+            info.cbSize = ctypes.sizeof(_SP_DEVINFO_DATA)
+            if not setupapi.SetupDiEnumDeviceInfo(hdev, idx, ctypes.byref(info)):
+                break
+            idx += 1
+
+            reg_type = wintypes.DWORD(0)
+            req = wintypes.DWORD(0)
+            cls_name = ""
+            if setupapi.SetupDiGetDeviceRegistryPropertyW(
+                hdev, ctypes.byref(info), SPDRP_CLASS, ctypes.byref(reg_type),
+                prop_buf, ctypes.sizeof(prop_buf), ctypes.byref(req)
+            ) and req.value >= 2:
+                cls_name = bytes(prop_buf[:req.value]).decode("utf-16-le", errors="ignore").rstrip("\x00")
+            if cls_name.upper() != "HIDCLASS":
+                continue
+
+            if not setupapi.SetupDiGetDeviceInstanceIdW(
+                hdev, ctypes.byref(info), id_buf, 512, ctypes.byref(req)
+            ):
+                continue
+            inst_id = id_buf.value
+
+            hw_ids = []
+            if setupapi.SetupDiGetDeviceRegistryPropertyW(
+                hdev, ctypes.byref(info), SPDRP_HARDWAREID, ctypes.byref(reg_type),
+                prop_buf, ctypes.sizeof(prop_buf), ctypes.byref(req)
+            ) and req.value >= 2:
+                hw_ids = _parse_wide_multi(bytes(prop_buf[:req.value]))
+
+            upper_inst = inst_id.upper()
+            upper_hw = " ".join(hw_ids).upper()
+            is_virt = (
+                "HIDMAESTRO" in upper_inst
+                or "HIDMAESTRO" in upper_hw
+                or "\\HM_" in upper_inst
+                or "HID\\HIDCLASS\\" in upper_inst
+                or "VIGEM" in upper_hw
+            )
+            out.append({
+                "instance_id": inst_id,
+                "path_token": inst_id.replace("\\", "#").lower(),
+                "hardware_ids": hw_ids,
+                "is_virtual": is_virt,
+            })
+    finally:
+        setupapi.SetupDiDestroyDeviceInfoList(hdev)
+    return out
+
+
+def virtual_path_tokens():
+    """Lowercased '#'-delimited instance tokens belonging to virtual HIDMaestro/ViGEm controllers."""
+    return {d["path_token"] for d in enumerate_hid_devnodes() if d["is_virtual"]}
+
+
+def is_virtual_device_path(path_str):
+    if not path_str:
+        return False
+    low = path_str.lower()
+    if "hidmaestro" in low or "#hm_" in low:
+        return True
+    for tok in virtual_path_tokens():
+        if tok and tok in low:
+            return True
+    return False
+
+
+def physical_instances_for_vid_pids(vid_pid_pairs):
+    """Find all physical (non-HIDMaestro/non-ViGEm) HIDClass instance IDs matching {(vid, pid), ...}."""
+    needles = set()
+    for vid, pid in vid_pid_pairs:
+        if not vid and not pid:
+            continue
+        needles.add("VID_%04X&PID_%04X" % (vid, pid))
+        needles.add("VID&02%04X_PID&%04X" % (vid, pid))
+        needles.add("VID&0002%04X_PID&%04X" % (vid, pid))
+    if not needles:
+        return []
+    matched = []
+    for d in enumerate_hid_devnodes():
+        if d["is_virtual"]:
+            continue
+        hay = (d["instance_id"] + " " + " ".join(d["hardware_ids"])).upper()
+        if any(n in hay for n in needles):
+            matched.append(d["instance_id"])
+    return matched
+
+
+# ── Direct \\.\HidHide IOCTL client ──
+
+class _HidHideDevice:
+    def __init__(self):
+        self.handle = None
+        if sys.platform != "win32":
+            return
+        k32 = ctypes.windll.kernel32
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+            ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        ]
+        k32.CreateFileW.restype = ctypes.c_void_p
+        k32.DeviceIoControl.argtypes = [
+            ctypes.c_void_p, wintypes.DWORD,
+            ctypes.c_void_p, wintypes.DWORD,
+            ctypes.c_void_p, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+        ]
+        k32.DeviceIoControl.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = wintypes.BOOL
+        self._k32 = k32
+
+        for access in (GENERIC_READ | GENERIC_WRITE, GENERIC_READ):
+            h = k32.CreateFileW(
+                r"\\.\HidHide", access, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None,
+            )
+            if h and h != INVALID_HANDLE_VALUE:
+                self.handle = h
+                break
+
+    @property
+    def available(self):
+        return self.handle is not None
+
+    def close(self):
+        if self.handle is not None:
+            self._k32.CloseHandle(self.handle)
+            self.handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _get_multi(self, code):
+        needed = wintypes.DWORD(0)
+        if not self._k32.DeviceIoControl(self.handle, code, None, 0, None, 0, ctypes.byref(needed), None):
+            return []
+        if needed.value == 0:
+            return []
+        buf = (ctypes.c_ubyte * needed.value)()
+        ret = wintypes.DWORD(0)
+        if not self._k32.DeviceIoControl(self.handle, code, None, 0, buf, needed.value, ctypes.byref(ret), None):
+            return []
+        return _parse_wide_multi(bytes(buf[:ret.value]))
+
+    def _set_multi(self, code, items):
+        raw = _encode_wide_multi(items)
+        buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+        ret = wintypes.DWORD(0)
+        return bool(self._k32.DeviceIoControl(self.handle, code, buf, len(raw), None, 0, ctypes.byref(ret), None))
+
+    def get_whitelist(self):
+        return self._get_multi(IOCTL_GET_WHITELIST)
+
+    def set_whitelist(self, items):
+        return self._set_multi(IOCTL_SET_WHITELIST, items)
+
+    def get_blacklist(self):
+        return self._get_multi(IOCTL_GET_BLACKLIST)
+
+    def set_blacklist(self, items):
+        return self._set_multi(IOCTL_SET_BLACKLIST, items)
+
+    def get_active(self):
+        val = ctypes.c_ubyte(0)
+        ret = wintypes.DWORD(0)
+        ok = self._k32.DeviceIoControl(self.handle, IOCTL_GET_ACTIVE, None, 0, ctypes.byref(val), 1, ctypes.byref(ret), None)
+        return bool(ok and val.value != 0)
+
+    def set_active(self, active):
+        val = ctypes.c_ubyte(1 if active else 0)
+        ret = wintypes.DWORD(0)
+        return bool(self._k32.DeviceIoControl(self.handle, IOCTL_SET_ACTIVE, ctypes.byref(val), 1, None, 0, ctypes.byref(ret), None))
+
+
+def _current_nt_image_path():
+    """Return NT device image path (\\Device\\HarddiskVolumeX\\...) required by HidHide's whitelist."""
+    if sys.platform != "win32":
+        return None
+    k32 = ctypes.windll.kernel32
+    k32.GetCurrentProcess.restype = ctypes.c_void_p
+    k32.QueryFullProcessImageNameW.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    buf = ctypes.create_unicode_buffer(4096)
+    sz = wintypes.DWORD(4096)
+    if k32.QueryFullProcessImageNameW(k32.GetCurrentProcess(), 1, buf, ctypes.byref(sz)):
+        return buf.value
+    return None
+
+
+def recover_orphan_hiding():
+    """Undo any device blacklist entries left behind if a previous session exited abnormally."""
+    if sys.platform != "win32" or not os.path.exists(STATE_FILE):
+        return
+    try:
+        saved = json.load(open(STATE_FILE, "r"))
+        added = {s.upper() for s in saved.get("added", [])}
+        was_active = saved.get("was_active", False)
+        with _HidHideDevice() as hh:
+            if hh.available and added:
+                cur = [s for s in hh.get_blacklist() if s.upper() not in added]
+                hh.set_blacklist(cur)
+                if not cur and not was_active:
+                    hh.set_active(False)
+        os.remove(STATE_FILE)
+    except Exception:
+        pass
 
 
 class Hider:
-    """Cloaks the physical devices (matched by name) from every app except ourselves."""
-    def __init__(self, names, log=print):
-        self.names, self.log, self.hidden = names, log, []
+    """Cloaks physical input HID devices from Steam/games while keeping our process whitelisted
+    and leaving virtual HIDMaestro devices completely visible."""
+
+    def __init__(self, vid_pid_pairs, log=print):
+        self.vid_pid_pairs = [(v, p) for v, p in vid_pid_pairs if v or p]
+        self.log = log
+        self.added = []
+        self.was_active = False
 
     def start(self):
-        if not os.path.exists(HH_CLI):
-            self.log("HidHide not available (reboot may be needed); devices not hidden")
+        if sys.platform != "win32":
             return
-        try:
-            exe = sys.executable
-            _cli("--app-reg", exe)
-            out = _cli("--dev-all").stdout
-            for grp in json.loads(out):
-                for d in grp.get("devices", []):
-                    label = (grp.get("friendlyName", "") + " " + d.get("deviceInstancePath", "")).lower()
-                    if any(n.lower() in label for n in self.names if n):
-                        _cli("--dev-hide", d["deviceInstancePath"])
-                        self.hidden.append(d["deviceInstancePath"])
-            _cli("--cloak-on")
-            self.log("Hidden %d device node(s)" % len(self.hidden))
-        except Exception as e:
-            self.log("HidHide setup failed: %s" % e)
+        with _HidHideDevice() as hh:
+            if not hh.available:
+                self.log("HidHide driver not active yet (reboot once if just installed); physical pads not hidden.")
+                return
+            try:
+                nt_exe = _current_nt_image_path()
+                if nt_exe:
+                    wl = hh.get_whitelist()
+                    if not any(x.upper() == nt_exe.upper() for x in wl):
+                        wl.append(nt_exe)
+                        hh.set_whitelist(wl)
+
+                targets = physical_instances_for_vid_pids(self.vid_pid_pairs)
+                bl = hh.get_blacklist()
+                existing = {x.upper() for x in bl}
+                self.was_active = hh.get_active()
+                for inst in targets:
+                    if inst.upper() not in existing:
+                        bl.append(inst)
+                        existing.add(inst.upper())
+                        self.added.append(inst)
+
+                if targets:
+                    hh.set_blacklist(bl)
+                    hh.set_active(True)
+                    try:
+                        with open(STATE_FILE, "w") as f:
+                            json.dump({"added": self.added, "was_active": self.was_active}, f)
+                    except Exception:
+                        pass
+                self.log("HidHide: cloaked %d physical HID interface(s) from other apps" % len(targets))
+            except Exception as e:
+                self.log("HidHide warning: %s" % e)
 
     def stop(self):
+        if sys.platform != "win32":
+            return
         try:
-            for p in self.hidden:
-                _cli("--dev-unhide", p)
-            if self.hidden:
-                _cli("--cloak-off")
+            with _HidHideDevice() as hh:
+                if hh.available and self.added:
+                    rm = {x.upper() for x in self.added}
+                    bl = [x for x in hh.get_blacklist() if x.upper() not in rm]
+                    hh.set_blacklist(bl)
+                    if not bl and not self.was_active:
+                        hh.set_active(False)
         except Exception:
             pass
-        self.hidden = []
+        self.added = []
+        try:
+            if os.path.exists(STATE_FILE):
+                os.remove(STATE_FILE)
+        except Exception:
+            pass

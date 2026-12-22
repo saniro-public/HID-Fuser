@@ -1,91 +1,287 @@
-"""Virtual output controllers (ViGEmBus via vgamepad)."""
+"""Virtual controller outputs powered by HIDMaestro (HmBridge.dll).
+
+Supports:
+- DualSense Edge (054C:0DF2) with rear back buttons, front Fn buttons, touchpad click, mute, and calibrated IMU
+- DualSense, DualShock 4 v2, Nintendo Switch Pro Controller, SInput / OpenPuck, Xbox Elite Series 2, Xbox 360
+- Flydigi Vader 5 Pro (37D7:2401) native V2 protocol with M1-M4, C/Z, LM/RM, Circle, and replaced IMU
+- Native cloning of either physical HID being fused ('native_pad' or 'native_gyro') via VID:PID catalog or live descriptor extraction
+- Any of HIDMaestro's 344 embedded controller profiles ('profile:<id>')
+"""
+from collections import OrderedDict
+import ctypes
+import json
+import os
 import time
-import importlib
+from . import drivers
+
+# HMButton bitmask (must match HIDMaestro.HMButton)
+HM_BTN = {
+    "a":        1 << 0,
+    "b":        1 << 1,
+    "x":        1 << 2,
+    "y":        1 << 3,
+    "lb":       1 << 4,
+    "rb":       1 << 5,
+    "back":     1 << 6,
+    "start":    1 << 7,
+    "ls":       1 << 8,
+    "rs":       1 << 9,
+    "guide":    1 << 10,
+    "touchpad": 1 << 11,
+    "share":    1 << 12,
+    "rp1":      1 << 13,  # RightPaddle  (DualSense Edge RB back paddle / Vader M1 / Elite P1)
+    "lp1":      1 << 14,  # LeftPaddle   (DualSense Edge LB back paddle / Vader M2 / Elite P3)
+    "misc":     1 << 15,  # Misc1        (DualSense Mic Mute / Switch Capture)
+    "rp2":      1 << 16,  # RightPaddle2 (DualSense Edge Right Fn / Vader M3 / Elite P2)
+    "lp2":      1 << 17,  # LeftPaddle2  (DualSense Edge Left Fn  / Vader M4 / Elite P4)
+}
+
+EXTRA_BTN = {
+    "c":      1 << 0,
+    "z":      1 << 1,
+    "lm":     1 << 2,
+    "rm":     1 << 3,
+    "circle": 1 << 4,
+}
+
+# HMHat octant: 0=None, 1=N, 2=NE, 3=E, 4=SE, 5=S, 6=SW, 7=W, 8=NW
+_HAT_MAP = {
+    (0, 1):   1,
+    (1, 1):   2,
+    (1, 0):   3,
+    (1, -1):  4,
+    (0, -1):  5,
+    (-1, -1): 6,
+    (-1, 0):  7,
+    (-1, 1):  8,
+}
+
+# Curated emulated controller presets shown in the output dropdown
+PRESET_OUTPUTS = OrderedDict([
+    ("dualsense-edge",      "DualSense Edge (PS5) [Gyro + Back Buttons + Fn]"),
+    ("dualsense",           "DualSense (PS5) [Gyro + Touchpad]"),
+    ("switch-pro-usb",      "Nintendo Switch Pro Controller [Gyro]"),
+    ("dualshock-4-v2",      "DualShock 4 v2 (PS4) [Gyro + Touchpad]"),
+    ("sinput",              "SInput / OpenPuck [Gyro + 4 Paddles]"),
+    ("flydigi-vader-5-pro", "Flydigi Vader 5 Pro [Gyro + M1-M4 + C/Z + LM/RM]"),
+    ("vader-4-pro",         "Flydigi Vader 4 Pro [Paddles M1-M4]"),
+    ("xbox-elite-v2",       "Xbox Elite Series 2 [4 Paddles, no gyro]"),
+    ("xbox-360-wired",      "Xbox 360 Controller [XInput, no gyro]"),
+])
+
+LEGACY_ALIASES = {
+    "ds4": "dualshock-4-v2",
+    "x360": "xbox-360-wired",
+}
+
+_bridge = None
 
 
-class _Lazy:
-    """Import vgamepad only when an output is created (it talks to the ViGEmBus driver on import)."""
-    def __getattr__(self, n):
-        return getattr(importlib.import_module("vgamepad"), n)
+def _load_bridge():
+    global _bridge
+    if _bridge is not None:
+        return _bridge
+
+    candidates = [
+        drivers.resource_path("drivers", "HmBridge.dll"),
+        drivers.resource_path("HmBridge.dll"),
+        os.path.abspath("HmBridge.dll"),
+    ]
+    lib = None
+    last_err = None
+    for p in candidates:
+        if not os.path.exists(p):
+            continue
+        try:
+            lib = ctypes.CDLL(p)
+            break
+        except OSError as e:
+            last_err = e
+    if lib is None:
+        raise RuntimeError("Could not load HmBridge.dll (%s)" % (last_err or "file not found"))
+
+    lib.hm_last_error.argtypes = []
+    lib.hm_last_error.restype = ctypes.c_char_p
+
+    lib.hm_init.argtypes = [ctypes.c_int]
+    lib.hm_init.restype = ctypes.c_int
+
+    lib.hm_list_profiles_json.argtypes = []
+    lib.hm_list_profiles_json.restype = ctypes.c_char_p
+
+    lib.hm_create_profile.argtypes = [ctypes.c_char_p]
+    lib.hm_create_profile.restype = ctypes.c_int
+
+    lib.hm_create_native_clone.argtypes = [ctypes.c_uint16, ctypes.c_uint16, ctypes.c_char_p]
+    lib.hm_create_native_clone.restype = ctypes.c_int
+
+    lib.hm_get_controller_info.argtypes = [ctypes.c_int]
+    lib.hm_get_controller_info.restype = ctypes.c_char_p
+
+    lib.hm_submit_state.argtypes = [
+        ctypes.c_int,     # handle
+        ctypes.c_uint32,  # hmButtons
+        ctypes.c_uint32,  # extraButtons
+        ctypes.c_uint8,   # hat
+        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,  # lx, ly, rx, ry
+        ctypes.c_float, ctypes.c_float,                                  # lt, rt
+        ctypes.c_float, ctypes.c_float, ctypes.c_float,                  # gyroRadX, Y, Z
+        ctypes.c_float, ctypes.c_float, ctypes.c_float,                  # accelMps2X, Y, Z
+        ctypes.c_uint32,  # timestampUs
+    ]
+    lib.hm_submit_state.restype = ctypes.c_int
+
+    lib.hm_submit_raw.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint8), ctypes.c_int]
+    lib.hm_submit_raw.restype = ctypes.c_int
+
+    lib.hm_poll_rumble.argtypes = [
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint16),
+        ctypes.POINTER(ctypes.c_uint16),
+        ctypes.POINTER(ctypes.c_uint16),
+        ctypes.POINTER(ctypes.c_uint16),
+    ]
+    lib.hm_poll_rumble.restype = ctypes.c_int
+
+    lib.hm_close_controller.argtypes = [ctypes.c_int]
+    lib.hm_close_controller.restype = ctypes.c_int
+
+    lib.hm_shutdown.argtypes = []
+    lib.hm_shutdown.restype = None
+
+    _bridge = lib
+    return lib
 
 
-vg = _Lazy()
-RAD_TO_DS4 = 16.0 * 180.0 / 3.14159265   # DS4 gyro: 16 LSB per deg/s (matches default calibration)
-ACCEL_TO_DS4 = 8192.0 / 9.80665          # 8192 LSB per g
+def last_error():
+    lib = _load_bridge()
+    err = lib.hm_last_error()
+    return err.decode(errors="replace") if err else "unknown HIDMaestro error"
 
 
-def _clamp16(v):
-    return int(max(-32768, min(32767, v)))
+def init_bridge(install_driver=True):
+    lib = _load_bridge()
+    n = lib.hm_init(1 if install_driver else 0)
+    if n < 0:
+        raise RuntimeError("HIDMaestro init failed: %s" % last_error())
+    return n
 
 
-def _u8(v):  # -1..1 -> 0..255
-    return int(max(0, min(255, round((v + 1) * 127.5))))
+def list_catalog_profiles():
+    """Return list of dicts for all deployable gamepad/joystick profiles in HIDMaestro."""
+    lib = _load_bridge()
+    raw = lib.hm_list_profiles_json()
+    if not raw:
+        return []
+    return json.loads(raw.decode(errors="replace"))
 
 
-class X360Output:
-    name = "x360"
-    def __init__(self):
-        self.pad = vg.VX360Gamepad()
+def normalize_output_key(key):
+    if not key:
+        return "dualsense-edge"
+    return LEGACY_ALIASES.get(key, key)
+
+
+class MaestroOutput:
+    """Active virtual controller managed through HIDMaestro."""
+
+    def __init__(self, output_key, native_target=None):
+        """
+        output_key:
+          - 'native_pad' or 'native_gyro' -> clones native_target={'vid': int, 'pid': int, 'name': str}
+          - '<preset_id>' or 'profile:<id>' -> creates that HIDMaestro profile
+        """
+        self.lib = _load_bridge()
+        init_bridge(install_driver=True)
+        key = normalize_output_key(output_key)
+        if key.startswith("profile:"):
+            key = key.split(":", 1)[1]
+
+        if key in ("native_pad", "native_gyro"):
+            if not native_target or not (native_target.get("vid") or native_target.get("pid")):
+                raise RuntimeError("Cannot clone native HID '%s': VID/PID unknown." % key)
+            vid = int(native_target["vid"])
+            pid = int(native_target["pid"])
+            nm = (native_target.get("name") or "").encode("utf-8")
+            self.handle = self.lib.hm_create_native_clone(vid, pid, nm)
+        else:
+            self.handle = self.lib.hm_create_profile(key.encode("utf-8"))
+
+        if self.handle < 0:
+            raise RuntimeError("Failed to create virtual output '%s': %s" % (key, last_error()))
+
+        info_p = self.lib.hm_get_controller_info(self.handle)
+        self.info = json.loads(info_p.decode(errors="replace")) if info_p else {"id": key, "mode": "catalog-profile"}
+        self.mode = self.info.get("mode", "catalog-profile")
+        self.profile_id = self.info.get("id", key)
+        self.display_name = "%s (%04X:%04X, %s)" % (
+            self.info.get("name", self.profile_id),
+            self.info.get("vid", 0),
+            self.info.get("pid", 0),
+            self.mode,
+        )
+        self._t0 = time.perf_counter()
+        self._r_low = ctypes.c_uint16(0)
+        self._r_high = ctypes.c_uint16(0)
+        self._r_lt = ctypes.c_uint16(0)
+        self._r_rt = ctypes.c_uint16(0)
+
+    @property
+    def supports_native_flydigi_extras(self):
+        return self.mode in ("flydigi-v2", "sinput")
+
     def send(self, s):
-        B = vg.XUSB_BUTTON
-        m = {"a": B.XUSB_GAMEPAD_A, "b": B.XUSB_GAMEPAD_B, "x": B.XUSB_GAMEPAD_X, "y": B.XUSB_GAMEPAD_Y,
-             "back": B.XUSB_GAMEPAD_BACK, "start": B.XUSB_GAMEPAD_START, "guide": B.XUSB_GAMEPAD_GUIDE,
-             "ls": B.XUSB_GAMEPAD_LEFT_THUMB, "rs": B.XUSB_GAMEPAD_RIGHT_THUMB,
-             "lb": B.XUSB_GAMEPAD_LEFT_SHOULDER, "rb": B.XUSB_GAMEPAD_RIGHT_SHOULDER,
-             "up": B.XUSB_GAMEPAD_DPAD_UP, "down": B.XUSB_GAMEPAD_DPAD_DOWN,
-             "left": B.XUSB_GAMEPAD_DPAD_LEFT, "right": B.XUSB_GAMEPAD_DPAD_RIGHT}
-        mask = 0
-        for k, bit in m.items():
-            if s.buttons.get(k):
-                mask |= bit
-        r = self.pad.report
-        r.wButtons = mask
-        r.sThumbLX, r.sThumbLY = int(s.lx * 32767), int(s.ly * 32767)
-        r.sThumbRX, r.sThumbRY = int(s.rx * 32767), int(s.ry * 32767)
-        r.bLeftTrigger, r.bRightTrigger = int(s.lt * 255), int(s.rt * 255)
-        self.pad.update()   # no gyro on Xbox 360 devices
-    def close(self):
-        del self.pad
-
-
-class DS4Output:
-    """Virtual DualShock 4 with gyro/accel. Steam Input reads it as a PS4 controller."""
-    name = "ds4"
-    def __init__(self):
-        self.pad = vg.VDS4Gamepad()
-        self.t0 = time.perf_counter()
-    def send(self, s):
-        rep = vg.DS4_REPORT_EX()
-        importlib.import_module('vgamepad.api').DS4_REPORT_INIT(rep.Report)
-        R = rep.Report
         b = s.buttons
-        hat = {(0, 1): 0, (1, 1): 1, (1, 0): 2, (1, -1): 3, (0, -1): 4, (-1, -1): 5, (-1, 0): 6, (-1, 1): 7}
-        dx = int(b["right"]) - int(b["left"]); dy = int(b["up"]) - int(b["down"])
-        btn = hat.get((dx, dy), 8)
-        for k, bit in (("x", vg.DS4_BUTTONS.DS4_BUTTON_SQUARE), ("a", vg.DS4_BUTTONS.DS4_BUTTON_CROSS), ("b", vg.DS4_BUTTONS.DS4_BUTTON_CIRCLE),
-                       ("y", vg.DS4_BUTTONS.DS4_BUTTON_TRIANGLE), ("lb", vg.DS4_BUTTONS.DS4_BUTTON_SHOULDER_LEFT),
-                       ("rb", vg.DS4_BUTTONS.DS4_BUTTON_SHOULDER_RIGHT), ("back", vg.DS4_BUTTONS.DS4_BUTTON_SHARE),
-                       ("start", vg.DS4_BUTTONS.DS4_BUTTON_OPTIONS), ("ls", vg.DS4_BUTTONS.DS4_BUTTON_THUMB_LEFT),
-                       ("rs", vg.DS4_BUTTONS.DS4_BUTTON_THUMB_RIGHT)):
-            if b[k]:
-                btn |= bit
-        if s.lt > 0.5: btn |= vg.DS4_BUTTONS.DS4_BUTTON_TRIGGER_LEFT
-        if s.rt > 0.5: btn |= vg.DS4_BUTTONS.DS4_BUTTON_TRIGGER_RIGHT
-        R.wButtons = btn
-        special = 0
-        if b["guide"]: special |= vg.DS4_SPECIAL_BUTTONS.DS4_SPECIAL_BUTTON_PS
-        if b["touchpad"]: special |= vg.DS4_SPECIAL_BUTTONS.DS4_SPECIAL_BUTTON_TOUCHPAD
-        R.bSpecial = special
-        R.bThumbLX, R.bThumbLY = _u8(s.lx), _u8(-s.ly)
-        R.bThumbRX, R.bThumbRY = _u8(s.rx), _u8(-s.ry)
-        R.bTriggerL, R.bTriggerR = int(s.lt * 255), int(s.rt * 255)
-        R.wTimestamp = int((time.perf_counter() - self.t0) * 1e6 / 5.33) & 0xFFFF
-        R.wGyroX, R.wGyroY, R.wGyroZ = (_clamp16(v * RAD_TO_DS4) for v in s.gyro)
-        R.wAccelX, R.wAccelY, R.wAccelZ = (_clamp16(v * ACCEL_TO_DS4) for v in s.accel)
-        R.bBatteryLvlSpecial = 0x1B
-        self.pad.update_from_extended_report(rep)
+        hm_mask = 0
+        for k, bit in HM_BTN.items():
+            if b.get(k):
+                hm_mask |= bit
+
+        extra_mask = 0
+        for k, bit in EXTRA_BTN.items():
+            if b.get(k):
+                extra_mask |= bit
+
+        dx = int(bool(b.get("right"))) - int(bool(b.get("left")))
+        dy = int(bool(b.get("up"))) - int(bool(b.get("down")))
+        hat = _HAT_MAP.get((dx, dy), 0)
+
+        ts_us = int((time.perf_counter() - self._t0) * 1_000_000) & 0xFFFFFFFF
+        gx, gy, gz = s.gyro
+        ax, ay, az = s.accel
+
+        rc = self.lib.hm_submit_state(
+            self.handle,
+            hm_mask,
+            extra_mask,
+            hat,
+            float(s.lx), float(s.ly), float(s.rx), float(s.ry),
+            float(s.lt), float(s.rt),
+            float(gx), float(gy), float(gz),
+            float(ax), float(ay), float(az),
+            ts_us,
+        )
+        if rc < 0:
+            raise RuntimeError("SubmitState failed: %s" % last_error())
+
+    def send_raw(self, raw_bytes):
+        arr = (ctypes.c_uint8 * len(raw_bytes)).from_buffer_copy(raw_bytes)
+        rc = self.lib.hm_submit_raw(self.handle, arr, len(raw_bytes))
+        if rc < 0:
+            raise RuntimeError("SubmitRaw failed: %s" % last_error())
+
+    def poll_rumble(self):
+        if self.lib.hm_poll_rumble(
+            self.handle,
+            ctypes.byref(self._r_low),
+            ctypes.byref(self._r_high),
+            ctypes.byref(self._r_lt),
+            ctypes.byref(self._r_rt),
+        ):
+            return (self._r_low.value, self._r_high.value, self._r_lt.value, self._r_rt.value)
+        return None
+
     def close(self):
-        del self.pad
-
-
-OUTPUTS = {"x360": X360Output, "ds4": DS4Output}
+        if getattr(self, "handle", -1) >= 0:
+            self.lib.hm_close_controller(self.handle)
+            self.handle = -1

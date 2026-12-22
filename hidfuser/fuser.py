@@ -1,68 +1,175 @@
-import time, threading
-from . import sources, outputs, drivers
+"""Core fusion loop: merges buttons/sticks/triggers/paddles from Pad source + IMU from Gyro source
+into a single virtual HID output (DualSense Edge, Switch Pro, or cloned native Pad/Gyro HID)."""
+import threading
+import time
+from . import drivers, outputs, sources
 from .state import State
 
-PADDLES = ["p1", "p2", "p3", "p4"]
+EXTRA_KEYS = ("rp1", "lp1", "rp2", "lp2", "c", "z")
 
 
 class Fuser:
-    def __init__(self, cfg, log=print):
-        self.cfg, self.log = cfg, log
+    def __init__(self, cfg, log=print, on_state=None):
+        self.cfg = cfg
+        self.log = log
+        self.on_state = on_state
         self.stop_evt = threading.Event()
-
-    def _open(self):
-        c = self.cfg
-        i = sources.find(c["pad"]["match"])
-        if i is None:
-            raise RuntimeError("Pad device '%s' not found. Run: python -m hidfuser list" % c["pad"]["match"])
-        self.pad = sources.SdlPad(i)
-        g = c["gyro"]
+        self.pad = None
         self.gyro = None
-        if g.get("raw_hid"):
-            self.gyro = sources.RawHidGyro(g["raw_hid"])
+        self.out = None
+        self.hider = None
+
+    def _resolve_inputs(self):
+        c = self.cfg
+        pad_info = sources.find_device(c["pad"], require_gyro=False)
+        if pad_info is None:
+            raise RuntimeError(
+                "Pad device '%s' not found. Click 'Refresh devices' and pick a connected controller."
+                % (c["pad"].get("match") or "?")
+            )
+        self.pad = sources.SdlPad(pad_info)
+
+        gcfg = c["gyro"]
+        self.gyro = None
+        self.gyro_info = None
+        if gcfg.get("raw_hid"):
+            self.gyro = sources.RawHidGyro(gcfg["raw_hid"])
+            self.gyro_info = {
+                "name": self.gyro.name,
+                "vid": self.gyro.vid,
+                "pid": self.gyro.pid,
+            }
         else:
-            j = sources.find(g["match"])
-            if j is not None:
-                self.gyro = self.pad if j == i else sources.SdlPad(j)
+            gyro_dev = sources.find_device(gcfg, require_gyro=True)
+            if gyro_dev is None and gcfg.get("match"):
+                # Fall back to name match without require_gyro check in case sensor opens on init
+                gyro_dev = sources.find_device(gcfg, require_gyro=False)
+            if gyro_dev is not None:
+                if gyro_dev["jid"] == pad_info["jid"]:
+                    self.gyro = self.pad
+                else:
+                    self.gyro = sources.SdlPad(gyro_dev)
+                self.gyro_info = {
+                    "name": self.gyro.name,
+                    "vid": self.gyro.vid,
+                    "pid": self.gyro.pid,
+                }
+
         if self.gyro is None or (isinstance(self.gyro, sources.SdlPad) and not self.gyro.has_gyro):
-            self.log("WARNING: no gyro source found; falling back to pad's own gyro (if any)")
+            self.log("WARNING: selected gyro source has no active gyro; falling back to pad's own gyro (if any).")
             self.gyro = self.pad
-        self.log("Pad: %s | Gyro: %s | Output: %s" % (self.pad.name, self.gyro.name, c["output"]))
-        self.out = outputs.OUTPUTS[c["output"]]()
+            self.gyro_info = {"name": self.pad.name, "vid": self.pad.vid, "pid": self.pad.pid}
+
+        self.pad_info = {"name": self.pad.name, "vid": self.pad.vid, "pid": self.pad.pid}
+
+    def _open_output(self):
+        out_key = outputs.normalize_output_key(self.cfg.get("output", "dualsense-edge"))
+        native_target = None
+        if out_key == "native_pad":
+            native_target = self.pad_info
+        elif out_key == "native_gyro":
+            native_target = self.gyro_info
+        self.out = outputs.MaestroOutput(out_key, native_target=native_target)
 
     def _fix_gyro(self, gyro):
         g = self.cfg["gyro"]
         x, y, z = gyro
-        if g["swap_xy"]:
+        if g.get("swap_xy"):
             x, y = y, x
-        inv = g["invert"]
-        sc = g["scale"]
-        return (x * sc * (-1 if inv[0] else 1), y * sc * (-1 if inv[1] else 1), z * sc * (-1 if inv[2] else 1))
+        inv = g.get("invert", [False, False, False])
+        sc = float(g.get("scale", 1.0))
+        return (
+            x * sc * (-1.0 if inv[0] else 1.0),
+            y * sc * (-1.0 if inv[1] else 1.0),
+            z * sc * (-1.0 if inv[2] else 1.0),
+        )
+
+    def _apply_extra_map(self, s: State):
+        emap = self.cfg.get("extra_map") or {}
+        native_extras = self.out.supports_native_flydigi_extras
+        for src in EXTRA_KEYS:
+            if not s.buttons.get(src):
+                continue
+            dst = emap.get(src, "native")
+            if not dst or dst == "native":
+                continue
+            if dst == "none":
+                s.buttons[src] = False
+                continue
+            # Keep C and Z as native C/Z buttons when outputting as native Flydigi Vader 5 Pro / SInput
+            if src in ("c", "z") and native_extras and dst in ("touchpad", "misc"):
+                continue
+            s.buttons[dst] = True
+            if src not in ("rp1", "lp1", "rp2", "lp2") or dst != src:
+                if src != dst:
+                    s.buttons[src] = False
 
     def run(self):
         sources.init()
-        self.hider = drivers.Hider([self.cfg["pad"]["match"], self.cfg["gyro"]["match"]], self.log)
-        self.hider.start()          # hide physical devices before Steam sees them
-        sources.sdl2.SDL_Quit(); sources.init()
-        self._open()
-        period = 1.0 / self.cfg["rate_hz"]
-        pm = self.cfg["paddle_map"]
-        s = State()
+        # 1. Open physical inputs first (before creating any virtual controller)
+        self._resolve_inputs()
         try:
+            # 2. Cloak physical HID interfaces from Steam/games (our exe is whitelisted,
+            #    and virtual HIDMaestro nodes are excluded by hardware ID)
+            vid_pids = [
+                (self.pad_info["vid"], self.pad_info["pid"]),
+                (self.gyro_info["vid"], self.gyro_info["pid"]),
+            ]
+            self.hider = drivers.Hider(vid_pids, log=self.log)
+            self.hider.start()
+
+            # 3. Create virtual fused controller
+            self._open_output()
+            self.log(
+                "Active — Pad: %s | Gyro: %s | Output: %s"
+                % (self.pad.name, self.gyro.name, self.out.display_name)
+            )
+
+            rate = max(60, min(1000, int(self.cfg.get("rate_hz", 500))))
+            period = 1.0 / rate
+            dz = float(self.cfg.get("deadzone", 0.0))
+            rumble_on = bool(self.cfg.get("rumble_passthrough", True))
+            s = State()
+            preview_tick = 0
+
             while not self.stop_evt.is_set():
-                t = time.perf_counter()
-                sources.sdl2.SDL_PumpEvents()
-                self.pad.read_pad(s)
-                for p in PADDLES:           # remap paddles to whatever the output can express
-                    if s.buttons.get(p) and pm.get(p):
-                        s.buttons[pm[p]] = True
+                t0 = time.perf_counter()
+                sources.pump()
+                self.pad.read_pad(s, deadzone=dz)
+                self._apply_extra_map(s)
+
                 gy, ac = self.gyro.read_motion()
-                if gy:
+                if gy is not None:
                     s.gyro = self._fix_gyro(gy)
-                if ac:
+                if ac is not None:
                     s.accel = ac
+
                 self.out.send(s)
-                time.sleep(max(0, period - (time.perf_counter() - t)))
+
+                if rumble_on:
+                    rum = self.out.poll_rumble()
+                    if rum is not None:
+                        self.pad.send_rumble(*rum)
+
+                if self.on_state is not None:
+                    preview_tick += 1
+                    if preview_tick >= max(1, rate // 25):  # ~25 Hz UI preview update
+                        preview_tick = 0
+                        try:
+                            self.on_state(s)
+                        except Exception:
+                            pass
+
+                elapsed = time.perf_counter() - t0
+                rem = period - elapsed
+                if rem > 0.0005:
+                    time.sleep(rem)
         finally:
-            self.out.close()
-            self.hider.stop()
+            if self.out is not None:
+                self.out.close()
+            if self.gyro is not None and self.gyro is not self.pad:
+                self.gyro.close()
+            if self.pad is not None:
+                self.pad.close()
+            if self.hider is not None:
+                self.hider.stop()

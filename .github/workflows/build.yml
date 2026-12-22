@@ -10,24 +10,44 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - name: Download driver installers to bundle
-        shell: bash
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "10.0.x" }
+
+      - name: Download SDL3, HidHide, and HIDMaestro SDK
+        shell: pwsh
         run: |
-          mkdir drivers
-          curl -L -o drivers/ViGEmBus_Setup.exe https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe
-          curl -L -o drivers/HidHide_Setup.exe https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe
-      - run: pip install -r requirements.txt pyinstaller
-        env: { VGAMEPAD_SKIP_VIGEMBUS_INSTALL: "true" }
-      - run: pyinstaller --onefile --windowed --uac-admin --name HIDFuser --add-data "drivers;drivers" --collect-all sdl2 --collect-all sdl2dll --collect-all vgamepad --collect-all hid run.py
-      - name: Smoke test exe
+          New-Item -ItemType Directory -Force -Path drivers, build_tmp | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe" -OutFile "drivers/HidHide_Setup.exe"
+          Invoke-WebRequest -Uri "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22-win32-x64.zip" -OutFile "build_tmp/sdl3.zip"
+          Expand-Archive -Path "build_tmp/sdl3.zip" -DestinationPath "build_tmp/sdl3" -Force
+          Copy-Item "build_tmp/sdl3/SDL3.dll" "drivers/SDL3.dll"
+          Invoke-WebRequest -Uri "https://github.com/hifihedgehog/HIDMaestro/releases/download/v2.4.2/HIDMaestro-v2.4.2.zip" -OutFile "build_tmp/hm.zip"
+          Expand-Archive -Path "build_tmp/hm.zip" -DestinationPath "build_tmp/hm" -Force
+          Copy-Item "build_tmp/hm/HIDMaestro.Core.dll" "drivers/HIDMaestro.Core.dll"
+
+      - name: Build NativeAOT HmBridge.dll
+        shell: pwsh
+        run: |
+          $env:PATH = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer;$env:PATH"
+          dotnet publish native/HmBridge.csproj -c Release -r win-x64 -o build_tmp/hm_aot
+          Copy-Item "build_tmp/hm_aot/HmBridge.dll" "drivers/HmBridge.dll"
+          Remove-Item "drivers/HIDMaestro.Core.dll" -Force
+
+      - name: Build standalone HIDFuser.exe
+        shell: pwsh
+        run: |
+          pip install -r requirements.txt pyinstaller
+          pyinstaller --onefile --windowed --uac-admin --name HIDFuser --add-data "drivers;drivers" --collect-all hid run.py
+
+      - name: Smoke test HIDFuser.exe (SDL3 + HmBridge + DualSense Edge catalog)
         shell: pwsh
         run: |
           $p = Start-Process dist\HIDFuser.exe -ArgumentList selftest -PassThru -WorkingDirectory $PWD
-          if (-not $p.WaitForExit(60000)) { $p.Kill(); Write-Host "TIMEOUT (probably an error dialog)" }
-          if (Test-Path boot.txt) { "boot ok" }
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); Write-Host "TIMEOUT during selftest" }
           if (Test-Path trace.txt) { Get-Content trace.txt }
           if (Test-Path $env:TEMP\HIDFuser_error.log) { Get-Content $env:TEMP\HIDFuser_error.log }
           if (-not (Test-Path selftest.txt)) { throw "selftest failed" }
           Get-Content selftest.txt
+
       - uses: actions/upload-artifact@v4
         with: { name: HIDFuser-exe, path: dist/HIDFuser.exe }

@@ -1,29 +1,62 @@
-import json, os
+import json
+import os
 
 DEFAULT = {
-    "pad":  {"match": "Vader", "comment": "substring of SDL device name: buttons/sticks/triggers/paddles"},
-    "gyro": {"match": "nRF52840", "comment": "SDL device with a sensor, OR set raw_hid below",
-             "raw_hid": None,
-             "invert": [False, False, False], "swap_xy": False, "scale": 1.0},
-    "output": "ds4",
-    "paddle_map": {"p1": "ls", "p2": "rs", "p3": "touchpad", "p4": "misc"},
+    "pad": {
+        "match": "Vader",
+        "vid": 0,
+        "pid": 0,
+        "path": "",
+    },
+    "gyro": {
+        "match": "nRF52840",
+        "vid": 0,
+        "pid": 0,
+        "path": "",
+        "raw_hid": None,
+        "invert": [False, False, False],
+        "swap_xy": False,
+        "scale": 1.0,
+    },
+    # 'dualsense-edge', 'native_pad', 'native_gyro', 'switch-pro-usb', 'dualsense',
+    # 'dualshock-4-v2', 'sinput', 'flydigi-vader-5-pro', 'xbox-elite-v2', 'xbox-360-wired',
+    # or 'profile:<any-hidmaestro-profile-id>'
+    "output": "dualsense-edge",
+    # Extra/paddle button routing:
+    # 'native' keeps each paddle/extra button on its native output slot (e.g. DualSense Edge
+    # back paddles LB/RB + Fn buttons FL/FR, or Vader 5 Pro M1-M4 + C/Z + LM/RM).
+    # For non-Flydigi outputs (like DualSense Edge), mapping 'c' -> 'touchpad' and 'z' -> 'misc'
+    # exposes C & Z as Touchpad Click & Mic Mute in Steam Input while keeping native C/Z on Vader 5 Pro.
+    "extra_map": {
+        "rp1": "native",
+        "lp1": "native",
+        "rp2": "native",
+        "lp2": "native",
+        "c": "touchpad",
+        "z": "misc",
+    },
+    "rumble_passthrough": True,
     "deadzone": 0.0,
-    "rate_hz": 250,
+    "rate_hz": 500,
 }
-# raw_hid example: {"vid": "0x239A", "pid": "0x8029", "report_id": 0,
-#   "offset": 1, "units_to_rads": 0.0010642}  (3x little-endian int16 gyro x,y,z at offset)
 
 
 def load(path):
     cfg = json.loads(json.dumps(DEFAULT))
     if os.path.exists(path):
-        with open(path) as f:
-            user = json.load(f)
-        for k, v in user.items():
-            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
-                cfg[k].update(v)
-            else:
-                cfg[k] = v
+        try:
+            with open(path, "r") as f:
+                user = json.load(f)
+            for k, v in user.items():
+                if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                    cfg[k].update(v)
+                else:
+                    cfg[k] = v
+        except Exception:
+            pass
+    # Migrate old v1 paddle_map if present and user hasn't customized extra_map
+    if cfg.get("output") in ("ds4", "x360"):
+        cfg["output"] = "dualshock-4-v2" if cfg["output"] == "ds4" else "xbox-360-wired"
     return cfg
 
 

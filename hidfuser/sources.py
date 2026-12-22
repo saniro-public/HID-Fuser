@@ -1,101 +1,434 @@
-"""Input sources: SDL2 (any gamepad, incl. its gyro) and raw HID gyro fallback."""
-import ctypes, struct, threading
-import sdl2
+"""Input sources: SDL3 (supports Flydigi Vader 5 Pro paddles/C/Z/LM/RM, OpenPuck/SInput,
+DualSense Edge, Switch Pro/2, Xbox, DirectInput) plus Raw HID gyro & raw passthrough."""
+import ctypes
+import os
+import struct
+import sys
+from . import drivers
 from .state import State
 
-_BTN = {
-    sdl2.SDL_CONTROLLER_BUTTON_A: "a", sdl2.SDL_CONTROLLER_BUTTON_B: "b",
-    sdl2.SDL_CONTROLLER_BUTTON_X: "x", sdl2.SDL_CONTROLLER_BUTTON_Y: "y",
-    sdl2.SDL_CONTROLLER_BUTTON_BACK: "back", sdl2.SDL_CONTROLLER_BUTTON_GUIDE: "guide",
-    sdl2.SDL_CONTROLLER_BUTTON_START: "start", sdl2.SDL_CONTROLLER_BUTTON_LEFTSTICK: "ls",
-    sdl2.SDL_CONTROLLER_BUTTON_RIGHTSTICK: "rs", sdl2.SDL_CONTROLLER_BUTTON_LEFTSHOULDER: "lb",
-    sdl2.SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: "rb", sdl2.SDL_CONTROLLER_BUTTON_DPAD_UP: "up",
-    sdl2.SDL_CONTROLLER_BUTTON_DPAD_DOWN: "down", sdl2.SDL_CONTROLLER_BUTTON_DPAD_LEFT: "left",
-    sdl2.SDL_CONTROLLER_BUTTON_DPAD_RIGHT: "right", sdl2.SDL_CONTROLLER_BUTTON_MISC1: "misc",
-    sdl2.SDL_CONTROLLER_BUTTON_PADDLE1: "p1", sdl2.SDL_CONTROLLER_BUTTON_PADDLE2: "p2",
-    sdl2.SDL_CONTROLLER_BUTTON_PADDLE3: "p3", sdl2.SDL_CONTROLLER_BUTTON_PADDLE4: "p4",
-    sdl2.SDL_CONTROLLER_BUTTON_TOUCHPAD: "touchpad",
+SDL_INIT_JOYSTICK = 0x00000200
+SDL_INIT_GAMEPAD  = 0x00002000
+SDL_INIT_EVENTS   = 0x00004000
+SDL_INIT_SENSOR   = 0x00008000
+
+SDL_SENSOR_ACCEL = 1
+SDL_SENSOR_GYRO  = 2
+
+SDL_AXIS_LEFTX         = 0
+SDL_AXIS_LEFTY         = 1
+SDL_AXIS_RIGHTX        = 2
+SDL_AXIS_RIGHTY        = 3
+SDL_AXIS_LEFT_TRIGGER  = 4
+SDL_AXIS_RIGHT_TRIGGER = 5
+
+# SDL3 SDL_GamepadButton enum -> normalized State button key
+_BTN_MAP = {
+    0:  "a",         # SOUTH
+    1:  "b",         # EAST
+    2:  "x",         # WEST
+    3:  "y",         # NORTH
+    4:  "back",
+    5:  "guide",
+    6:  "start",
+    7:  "ls",
+    8:  "rs",
+    9:  "lb",
+    10: "rb",
+    11: "up",
+    12: "down",
+    13: "left",
+    14: "right",
+    15: "misc",      # MISC1 (Mute / Share / Capture)
+    16: "rp1",       # RIGHT_PADDLE1 (DualSense Edge RB back paddle / Flydigi M1 / Elite P1)
+    17: "lp1",       # LEFT_PADDLE1  (DualSense Edge LB back paddle / Flydigi M2 / Elite P3)
+    18: "rp2",       # RIGHT_PADDLE2 (DualSense Edge Right Fn / Flydigi M3 / Elite P2)
+    19: "lp2",       # LEFT_PADDLE2  (DualSense Edge Left Fn  / Flydigi M4 / Elite P4)
+    20: "touchpad",  # TOUCHPAD click
+    21: "c",         # MISC2 (Flydigi C)
+    22: "z",         # MISC3 (Flydigi Z)
+    23: "lm",        # MISC4 (Flydigi LM)
+    24: "rm",        # MISC5 (Flydigi RM)
+    25: "circle",    # MISC6 (Flydigi Circle)
 }
 
-
-def init():
-    sdl2.SDL_SetHint(b"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", b"1")
-    sdl2.SDL_SetHint(b"SDL_JOYSTICK_HIDAPI", b"1")
-    if sdl2.SDL_Init(sdl2.SDL_INIT_GAMECONTROLLER | sdl2.SDL_INIT_JOYSTICK | sdl2.SDL_INIT_SENSOR) != 0:
-        raise RuntimeError(sdl2.SDL_GetError().decode())
+_sdl = None
+_initialized = False
 
 
-def list_devices():
-    out = []
-    for i in range(sdl2.SDL_NumJoysticks()):
-        out.append((i, sdl2.SDL_JoystickNameForIndex(i).decode(errors="replace"),
-                    bool(sdl2.SDL_IsGameController(i))))
-    return out
+def _load_sdl3():
+    global _sdl
+    if _sdl is not None:
+        return _sdl
+
+    candidates = [
+        drivers.resource_path("drivers", "SDL3.dll"),
+        drivers.resource_path("SDL3.dll"),
+        "SDL3.dll",
+        "libSDL3.so.0",
+        "libSDL3.so",
+    ]
+    last_err = None
+    lib = None
+    for p in candidates:
+        if os.path.sep in p and not os.path.exists(p):
+            continue
+        try:
+            lib = ctypes.CDLL(p)
+            break
+        except OSError as e:
+            last_err = e
+    if lib is None:
+        raise RuntimeError("Could not load SDL3.dll (%s)" % last_err)
+
+    lib.SDL_SetHint.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    lib.SDL_SetHint.restype = ctypes.c_bool
+    lib.SDL_Init.argtypes = [ctypes.c_uint32]
+    lib.SDL_Init.restype = ctypes.c_bool
+    lib.SDL_Quit.argtypes = []
+    lib.SDL_Quit.restype = None
+    lib.SDL_GetError.argtypes = []
+    lib.SDL_GetError.restype = ctypes.c_char_p
+    lib.SDL_free.argtypes = [ctypes.c_void_p]
+    lib.SDL_free.restype = None
+    lib.SDL_PumpEvents.argtypes = []
+    lib.SDL_PumpEvents.restype = None
+    lib.SDL_UpdateGamepads.argtypes = []
+    lib.SDL_UpdateGamepads.restype = None
+
+    lib.SDL_GetGamepads.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    lib.SDL_GetGamepads.restype = ctypes.c_void_p
+    lib.SDL_GetJoysticks.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    lib.SDL_GetJoysticks.restype = ctypes.c_void_p
+    lib.SDL_IsGamepad.argtypes = [ctypes.c_uint32]
+    lib.SDL_IsGamepad.restype = ctypes.c_bool
+
+    lib.SDL_GetGamepadNameForID.argtypes = [ctypes.c_uint32]
+    lib.SDL_GetGamepadNameForID.restype = ctypes.c_char_p
+    lib.SDL_GetGamepadPathForID.argtypes = [ctypes.c_uint32]
+    lib.SDL_GetGamepadPathForID.restype = ctypes.c_char_p
+    lib.SDL_GetGamepadVendorForID.argtypes = [ctypes.c_uint32]
+    lib.SDL_GetGamepadVendorForID.restype = ctypes.c_uint16
+    lib.SDL_GetGamepadProductForID.argtypes = [ctypes.c_uint32]
+    lib.SDL_GetGamepadProductForID.restype = ctypes.c_uint16
+
+    lib.SDL_GetJoystickNameForID.argtypes = [ctypes.c_uint32]
+    lib.SDL_GetJoystickNameForID.restype = ctypes.c_char_p
+    lib.SDL_GetJoystickPathForID.argtypes = [ctypes.c_uint32]
+    lib.SDL_GetJoystickPathForID.restype = ctypes.c_char_p
+    lib.SDL_GetJoystickVendorForID.argtypes = [ctypes.c_uint32]
+    lib.SDL_GetJoystickVendorForID.restype = ctypes.c_uint16
+    lib.SDL_GetJoystickProductForID.argtypes = [ctypes.c_uint32]
+    lib.SDL_GetJoystickProductForID.restype = ctypes.c_uint16
+
+    lib.SDL_OpenGamepad.argtypes = [ctypes.c_uint32]
+    lib.SDL_OpenGamepad.restype = ctypes.c_void_p
+    lib.SDL_CloseGamepad.argtypes = [ctypes.c_void_p]
+    lib.SDL_CloseGamepad.restype = None
+    lib.SDL_GetGamepadName.argtypes = [ctypes.c_void_p]
+    lib.SDL_GetGamepadName.restype = ctypes.c_char_p
+    lib.SDL_GetGamepadPath.argtypes = [ctypes.c_void_p]
+    lib.SDL_GetGamepadPath.restype = ctypes.c_char_p
+    lib.SDL_GetGamepadSerial.argtypes = [ctypes.c_void_p]
+    lib.SDL_GetGamepadSerial.restype = ctypes.c_char_p
+    lib.SDL_GetGamepadVendor.argtypes = [ctypes.c_void_p]
+    lib.SDL_GetGamepadVendor.restype = ctypes.c_uint16
+    lib.SDL_GetGamepadProduct.argtypes = [ctypes.c_void_p]
+    lib.SDL_GetGamepadProduct.restype = ctypes.c_uint16
+
+    lib.SDL_GamepadHasButton.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.SDL_GamepadHasButton.restype = ctypes.c_bool
+    lib.SDL_GetGamepadButton.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.SDL_GetGamepadButton.restype = ctypes.c_bool
+    lib.SDL_GetGamepadAxis.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.SDL_GetGamepadAxis.restype = ctypes.c_int16
+
+    lib.SDL_GamepadHasSensor.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.SDL_GamepadHasSensor.restype = ctypes.c_bool
+    lib.SDL_SetGamepadSensorEnabled.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_bool]
+    lib.SDL_SetGamepadSensorEnabled.restype = ctypes.c_bool
+    lib.SDL_GetGamepadSensorData.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_int
+    ]
+    lib.SDL_GetGamepadSensorData.restype = ctypes.c_bool
+
+    lib.SDL_RumbleGamepad.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16, ctypes.c_uint32]
+    lib.SDL_RumbleGamepad.restype = ctypes.c_bool
+    lib.SDL_RumbleGamepadTriggers.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16, ctypes.c_uint32]
+    lib.SDL_RumbleGamepadTriggers.restype = ctypes.c_bool
+
+    _sdl = lib
+    return lib
 
 
-def find(match):
-    m = match.lower()
-    for i, name, is_gc in list_devices():
-        if m in name.lower() and is_gc:
-            return i
+def init(force_reinit=False):
+    global _initialized
+    lib = _load_sdl3()
+    if force_reinit and _initialized:
+        lib.SDL_Quit()
+        _initialized = False
+    if _initialized:
+        lib.SDL_PumpEvents()
+        lib.SDL_UpdateGamepads()
+        return
+    lib.SDL_SetHint(b"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", b"1")
+    lib.SDL_SetHint(b"SDL_JOYSTICK_HIDAPI", b"1")
+    if not lib.SDL_Init(SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK | SDL_INIT_SENSOR | SDL_INIT_EVENTS):
+        err = lib.SDL_GetError()
+        raise RuntimeError("SDL3 init failed: %s" % (err.decode(errors="replace") if err else "unknown"))
+    _initialized = True
+    lib.SDL_PumpEvents()
+    lib.SDL_UpdateGamepads()
+
+
+def pump():
+    lib = _load_sdl3()
+    lib.SDL_PumpEvents()
+    lib.SDL_UpdateGamepads()
+
+
+def _is_virtual_sdl_device(lib, jid, path_str):
+    if drivers.is_virtual_device_path(path_str):
+        return True
+    gp = lib.SDL_OpenGamepad(jid)
+    if gp:
+        try:
+            ser_p = lib.SDL_GetGamepadSerial(gp)
+            ser = ser_p.decode(errors="replace") if ser_p else ""
+            if ser.upper().startswith("HM-CTL-") or ser.upper().startswith("02-48-4D-") or ser.upper().startswith("02:48:4D:"):
+                return True
+        finally:
+            lib.SDL_CloseGamepad(gp)
+    return False
+
+
+def list_devices(include_virtual=False):
+    """Return list of dicts for connected physical joysticks/gamepads."""
+    init()
+    lib = _load_sdl3()
+    lib.SDL_PumpEvents()
+    lib.SDL_UpdateGamepads()
+
+    count = ctypes.c_int(0)
+    ptr = lib.SDL_GetJoysticks(ctypes.byref(count))
+    if not ptr or count.value <= 0:
+        if ptr:
+            lib.SDL_free(ptr)
+        return []
+
+    try:
+        ids = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint32 * count.value)).contents[:]
+    finally:
+        lib.SDL_free(ptr)
+
+    virt_tokens = set() if include_virtual else drivers.virtual_path_tokens()
+    devices = []
+    for jid in ids:
+        is_gc = bool(lib.SDL_IsGamepad(jid))
+        if is_gc:
+            nm_p = lib.SDL_GetGamepadNameForID(jid)
+            pt_p = lib.SDL_GetGamepadPathForID(jid)
+            vid = int(lib.SDL_GetGamepadVendorForID(jid))
+            pid = int(lib.SDL_GetGamepadProductForID(jid))
+        else:
+            nm_p = lib.SDL_GetJoystickNameForID(jid)
+            pt_p = lib.SDL_GetJoystickPathForID(jid)
+            vid = int(lib.SDL_GetJoystickVendorForID(jid))
+            pid = int(lib.SDL_GetJoystickProductForID(jid))
+
+        name = nm_p.decode(errors="replace") if nm_p else ("Device %04X:%04X" % (vid, pid))
+        path = pt_p.decode(errors="replace") if pt_p else ""
+
+        if not include_virtual:
+            low = path.lower()
+            if "hidmaestro" in low or "#hm_" in low or any(t and t in low for t in virt_tokens):
+                continue
+            if is_gc and _is_virtual_sdl_device(lib, jid, path):
+                continue
+
+        has_gyro = False
+        has_accel = False
+        has_paddles = False
+        has_extra = False
+        if is_gc:
+            gp = lib.SDL_OpenGamepad(jid)
+            if gp:
+                try:
+                    has_gyro = bool(lib.SDL_GamepadHasSensor(gp, SDL_SENSOR_GYRO))
+                    has_accel = bool(lib.SDL_GamepadHasSensor(gp, SDL_SENSOR_ACCEL))
+                    has_paddles = any(
+                        bool(lib.SDL_GamepadHasButton(gp, b)) for b in (16, 17, 18, 19)
+                    )
+                    has_extra = any(
+                        bool(lib.SDL_GamepadHasButton(gp, b)) for b in (20, 21, 22, 23, 24, 25)
+                    )
+                finally:
+                    lib.SDL_CloseGamepad(gp)
+
+        devices.append({
+            "jid": int(jid),
+            "name": name,
+            "vid": vid,
+            "pid": pid,
+            "path": path,
+            "is_gamepad": is_gc,
+            "has_gyro": has_gyro,
+            "has_accel": has_accel,
+            "has_paddles": has_paddles,
+            "has_extra": has_extra,
+        })
+    return devices
+
+
+def find_device(spec, require_gyro=False):
+    """Find a physical SDL3 gamepad matching spec (dict with vid/pid/path/match or name substring)."""
+    devs = [d for d in list_devices(include_virtual=False) if d["is_gamepad"]]
+    if require_gyro:
+        devs = [d for d in devs if d["has_gyro"]]
+    if not devs:
+        return None
+
+    if isinstance(spec, str):
+        spec = {"match": spec}
+    path = (spec.get("path") or "").lower()
+    vid = spec.get("vid") or 0
+    pid = spec.get("pid") or 0
+    match = (spec.get("match") or "").lower()
+
+    if path:
+        for d in devs:
+            if d["path"].lower() == path:
+                return d
+    if vid and pid:
+        for d in devs:
+            if d["vid"] == vid and d["pid"] == pid:
+                return d
+    if match:
+        for d in devs:
+            if match in d["name"].lower():
+                return d
     return None
 
 
 class SdlPad:
-    """Reads a game controller through SDL (buttons, axes, optional sensors)."""
-    def __init__(self, index):
-        self.gc = sdl2.SDL_GameControllerOpen(index)
+    """Reads a physical game controller through SDL3 (buttons, paddles, extra buttons, sticks, triggers, IMU)."""
+
+    def __init__(self, dev_info):
+        self.lib = _load_sdl3()
+        self.jid = dev_info["jid"]
+        self.gc = self.lib.SDL_OpenGamepad(self.jid)
         if not self.gc:
-            raise RuntimeError(sdl2.SDL_GetError().decode())
-        self.name = sdl2.SDL_GameControllerName(self.gc).decode(errors="replace")
-        self.has_gyro = bool(sdl2.SDL_GameControllerHasSensor(self.gc, sdl2.SDL_SENSOR_GYRO))
-        self.has_accel = bool(sdl2.SDL_GameControllerHasSensor(self.gc, sdl2.SDL_SENSOR_ACCEL))
+            err = self.lib.SDL_GetError()
+            raise RuntimeError("Failed to open gamepad '%s': %s" % (
+                dev_info.get("name"), err.decode(errors="replace") if err else "unknown"
+            ))
+        nm_p = self.lib.SDL_GetGamepadName(self.gc)
+        self.name = nm_p.decode(errors="replace") if nm_p else dev_info["name"]
+        self.vid = int(self.lib.SDL_GetGamepadVendor(self.gc)) or dev_info.get("vid", 0)
+        self.pid = int(self.lib.SDL_GetGamepadProduct(self.gc)) or dev_info.get("pid", 0)
+        pt_p = self.lib.SDL_GetGamepadPath(self.gc)
+        self.path = pt_p.decode(errors="replace") if pt_p else dev_info.get("path", "")
+
+        self.has_gyro = bool(self.lib.SDL_GamepadHasSensor(self.gc, SDL_SENSOR_GYRO))
+        self.has_accel = bool(self.lib.SDL_GamepadHasSensor(self.gc, SDL_SENSOR_ACCEL))
         if self.has_gyro:
-            sdl2.SDL_GameControllerSetSensorEnabled(self.gc, sdl2.SDL_SENSOR_GYRO, 1)
+            self.lib.SDL_SetGamepadSensorEnabled(self.gc, SDL_SENSOR_GYRO, True)
         if self.has_accel:
-            sdl2.SDL_GameControllerSetSensorEnabled(self.gc, sdl2.SDL_SENSOR_ACCEL, 1)
+            self.lib.SDL_SetGamepadSensorEnabled(self.gc, SDL_SENSOR_ACCEL, True)
+        self._gbuf = (ctypes.c_float * 3)()
+        self._abuf = (ctypes.c_float * 3)()
 
     def _axis(self, a):
-        v = sdl2.SDL_GameControllerGetAxis(self.gc, a)
-        return max(-1.0, v / 32767.0)
+        v = int(self.lib.SDL_GetGamepadAxis(self.gc, a))
+        return max(-1.0, min(1.0, v / 32767.0))
 
-    def read_pad(self, s: State):
-        for sdlb, name in _BTN.items():
-            s.buttons[name] = bool(sdl2.SDL_GameControllerGetButton(self.gc, sdlb))
-        s.lx, s.ly = self._axis(sdl2.SDL_CONTROLLER_AXIS_LEFTX), -self._axis(sdl2.SDL_CONTROLLER_AXIS_LEFTY)
-        s.rx, s.ry = self._axis(sdl2.SDL_CONTROLLER_AXIS_RIGHTX), -self._axis(sdl2.SDL_CONTROLLER_AXIS_RIGHTY)
-        s.lt = max(0.0, self._axis(sdl2.SDL_CONTROLLER_AXIS_TRIGGERLEFT))
-        s.rt = max(0.0, self._axis(sdl2.SDL_CONTROLLER_AXIS_TRIGGERRIGHT))
+    def read_pad(self, s: State, deadzone: float = 0.0):
+        for sdl_btn, key in _BTN_MAP.items():
+            s.buttons[key] = bool(self.lib.SDL_GetGamepadButton(self.gc, sdl_btn))
+        lx, ly = self._axis(SDL_AXIS_LEFTX), -self._axis(SDL_AXIS_LEFTY)
+        rx, ry = self._axis(SDL_AXIS_RIGHTX), -self._axis(SDL_AXIS_RIGHTY)
+        if deadzone > 0.0:
+            if (lx * lx + ly * ly) ** 0.5 < deadzone:
+                lx = ly = 0.0
+            if (rx * rx + ry * ry) ** 0.5 < deadzone:
+                rx = ry = 0.0
+        s.lx, s.ly = lx, ly
+        s.rx, s.ry = rx, ry
+        s.lt = max(0.0, self._axis(SDL_AXIS_LEFT_TRIGGER))
+        s.rt = max(0.0, self._axis(SDL_AXIS_RIGHT_TRIGGER))
 
     def read_motion(self):
-        g = (ctypes.c_float * 3)()
-        a = (ctypes.c_float * 3)()
         gyro = accel = None
-        if self.has_gyro and sdl2.SDL_GameControllerGetSensorData(self.gc, sdl2.SDL_SENSOR_GYRO, g, 3) == 0:
-            gyro = tuple(g)
-        if self.has_accel and sdl2.SDL_GameControllerGetSensorData(self.gc, sdl2.SDL_SENSOR_ACCEL, a, 3) == 0:
-            accel = tuple(a)
+        if self.has_gyro and self.lib.SDL_GetGamepadSensorData(self.gc, SDL_SENSOR_GYRO, self._gbuf, 3):
+            gyro = (float(self._gbuf[0]), float(self._gbuf[1]), float(self._gbuf[2]))
+        if self.has_accel and self.lib.SDL_GetGamepadSensorData(self.gc, SDL_SENSOR_ACCEL, self._abuf, 3):
+            accel = (float(self._abuf[0]), float(self._abuf[1]), float(self._abuf[2]))
         return gyro, accel
+
+    def send_rumble(self, low16, high16, lt16=0, rt16=0):
+        try:
+            self.lib.SDL_RumbleGamepad(self.gc, int(low16) & 0xFFFF, int(high16) & 0xFFFF, 200)
+            if lt16 or rt16:
+                self.lib.SDL_RumbleGamepadTriggers(self.gc, int(lt16) & 0xFFFF, int(rt16) & 0xFFFF, 200)
+        except Exception:
+            pass
+
+    def close(self):
+        if self.gc:
+            self.lib.SDL_CloseGamepad(self.gc)
+            self.gc = None
 
 
 class RawHidGyro:
-    """Fallback for a custom HID device (e.g. nRF52840 firmware) that isn't an SDL gamepad."""
+    """Reads gyro (and optional raw packet stream) from a custom HID device (e.g. DIY nRF52840 IMU firmware)."""
+
     def __init__(self, cfg):
         import hid
         self.cfg = cfg
+        self.vid = int(str(cfg["vid"]), 0)
+        self.pid = int(str(cfg["pid"]), 0)
         self.dev = hid.device()
-        self.dev.open(int(str(cfg["vid"]), 0), int(str(cfg["pid"]), 0))
+        # Open non-virtual path matching vid:pid if available
+        target_path = None
+        for d in hid.enumerate(self.vid, self.pid):
+            p = d.get("path")
+            p_str = p.decode(errors="replace") if isinstance(p, (bytes, bytearray)) else str(p or "")
+            ser = d.get("serial_number") or ""
+            if ser.upper().startswith("HM-CTL-") or drivers.is_virtual_device_path(p_str):
+                continue
+            target_path = p
+            break
+        if target_path:
+            self.dev.open_path(target_path)
+        else:
+            self.dev.open(self.vid, self.pid)
         self.dev.set_nonblocking(True)
         self.gyro = (0.0, 0.0, 0.0)
         self.accel = None
-        self.name = "raw HID %s:%s" % (cfg["vid"], cfg["pid"])
+        self.last_raw = None
+        self.name = cfg.get("name") or ("Raw HID %04X:%04X" % (self.vid, self.pid))
 
     def read_motion(self):
-        off, k = self.cfg.get("offset", 1), self.cfg.get("units_to_rads", 1.0)
-        while True:  # drain, keep newest
-            data = self.dev.read(64)
+        off = int(self.cfg.get("offset", 1))
+        k = float(self.cfg.get("units_to_rads", 0.0010642))
+        acc_off = self.cfg.get("accel_offset")
+        acc_k = float(self.cfg.get("accel_units_to_mps2", 9.80665 / 4096.0))
+        while True:
+            data = self.dev.read(128)
             if not data:
                 break
-            if len(data) >= off + 6:
-                self.gyro = tuple(v * k for v in struct.unpack_from("<hhh", bytes(data), off))
+            raw = bytes(data)
+            self.last_raw = raw
+            if len(raw) >= off + 6:
+                gx, gy, gz = struct.unpack_from("<hhh", raw, off)
+                self.gyro = (gx * k, gy * k, gz * k)
+            if acc_off is not None and len(raw) >= int(acc_off) + 6:
+                ax, ay, az = struct.unpack_from("<hhh", raw, int(acc_off))
+                self.accel = (ax * acc_k, ay * acc_k, az * acc_k)
         return self.gyro, self.accel
+
+    def close(self):
+        try:
+            self.dev.close()
+        except Exception:
+            pass

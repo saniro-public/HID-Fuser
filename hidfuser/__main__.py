@@ -1,5 +1,6 @@
-import argparse, sys
-from . import config, sources
+import argparse
+import sys
+from . import config, outputs, sources
 from .fuser import Fuser
 
 CFG = "config.json"
@@ -7,43 +8,79 @@ CFG = "config.json"
 
 def main():
     ap = argparse.ArgumentParser(prog="hidfuser")
-    ap.add_argument("cmd", choices=["list", "run", "gui", "selftest"], nargs="?", default="gui")
+    ap.add_argument("cmd", choices=["list", "profiles", "run", "gui", "selftest"], nargs="?", default="gui")
     ap.add_argument("-c", "--config", default=CFG)
-    ap.add_argument("-o", "--output", choices=["ds4", "x360"])
+    ap.add_argument(
+        "-o", "--output",
+        help="Output profile: dualsense-edge, native_pad, native_gyro, switch-pro-usb, dualsense, dualshock-4-v2, sinput, flydigi-vader-5-pro, xbox-elite-v2, xbox-360-wired, or profile:<id>",
+    )
     a = ap.parse_args()
+
     if a.cmd == "selftest":
-        def t(m): open("trace.txt", "a").write(m + "\n")
+        def t(m):
+            with open("trace.txt", "a") as tf:
+                tf.write(m + "\n")
+
         t("start")
-        import tkinter; t("tkinter")
-        import hid; t("hid")
-        import sdl2; t("sdl2")
-        sources.init(); t("sdl init")
-        try:
-            import vgamepad; t("vgamepad")
-        except RuntimeError as e:   # expected on CI: no ViGEmBus driver installed
-            t("vgamepad import reached driver check: %s" % e)
-        open("selftest.txt", "w").write("OK %d devices" % len(sources.list_devices()))
+        import tkinter  # noqa: F401
+        t("tkinter")
+        import hid  # noqa: F401
+        t("hid")
+        sources.init()
+        devs = sources.list_devices()
+        t("sdl3 init (%d devices)" % len(devs))
+        n_prof = outputs.init_bridge(install_driver=False)
+        catalog = outputs.list_catalog_profiles()
+        ids = {p["id"] for p in catalog}
+        for req in ("dualsense-edge", "dualsense", "switch-pro-usb", "dualshock-4-v2", "sinput", "flydigi-vader-5-pro", "xbox-360-wired"):
+            if req not in ids:
+                raise RuntimeError("Missing expected profile in HmBridge: %s" % req)
+        t("hmbridge ok (%d embedded, %d catalog)" % (n_prof, len(catalog)))
+        with open("selftest.txt", "w") as sf:
+            sf.write("OK sdl3_devices=%d hm_profiles=%d" % (len(devs), len(catalog)))
         return
-    if sys.platform == "win32" and a.cmd not in ("list",):
+
+    if sys.platform == "win32" and a.cmd not in ("list", "profiles"):
         from . import drivers
         if drivers.ensure_drivers():
-            print("HidHide was just installed; if devices are not hidden, reboot once.")
+            print("HidHide was just installed; if physical devices are still visible to Steam, reboot once.")
+
     cfg = config.load(a.config)
-    if a.output: cfg["output"] = a.output
+    if a.output:
+        cfg["output"] = a.output
+
     if a.cmd == "list":
         sources.init()
-        for i, n, gc in sources.list_devices():
-            print(i, n, "(gamepad)" if gc else "(joystick only)")
+        for d in sources.list_devices():
+            kind = "gamepad" if d["is_gamepad"] else "joystick"
+            extras = []
+            if d["has_paddles"]:
+                extras.append("paddles")
+            if d["has_gyro"]:
+                extras.append("gyro")
+            print("%s (%04X:%04X) [%s%s]" % (
+                d["name"], d["vid"], d["pid"], kind,
+                (", " + ", ".join(extras)) if extras else ""
+            ))
+    elif a.cmd == "profiles":
+        for p in outputs.list_catalog_profiles():
+            print("%-28s  %04X:%04X  %-10s  %s — %s" % (
+                p["id"], p["vid"], p["pid"], p["connection"], p["vendor"], p["name"]
+            ))
     elif a.cmd == "run":
-        try: Fuser(cfg).run()
-        except KeyboardInterrupt: pass
+        try:
+            Fuser(cfg).run()
+        except KeyboardInterrupt:
+            pass
     else:
         from .gui import run_gui
         run_gui(cfg, a.config)
 
 
 def safe_main():
-    import traceback, tempfile, os
+    import os
+    import tempfile
+    import traceback
     try:
         main()
     except SystemExit:
@@ -51,10 +88,16 @@ def safe_main():
     except BaseException:
         tb = traceback.format_exc()
         path = os.path.join(tempfile.gettempdir(), "HIDFuser_error.log")
-        open(path, "w").write(tb)
+        try:
+            with open(path, "w") as f:
+                f.write(tb)
+        except Exception:
+            pass
         try:
             import ctypes
-            ctypes.windll.user32.MessageBoxW(0, tb[-1500:] + "\n\nSaved to " + path, "HID Fuser crashed", 0x10)
+            ctypes.windll.user32.MessageBoxW(
+                0, tb[-1500:] + "\n\nSaved to " + path, "HID Fuser crashed", 0x10
+            )
         except Exception:
             print(tb)
 
