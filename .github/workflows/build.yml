@@ -22,8 +22,10 @@ jobs:
       - name: Smoke test exe
         shell: pwsh
         run: |
-          Start-Process dist\HIDFuser.exe -ArgumentList selftest -Wait -WorkingDirectory $PWD
-          if (-not (Test-Path selftest.txt)) { Get-Content $env:TEMP\HIDFuser_error.log -ErrorAction SilentlyContinue; throw "selftest failed" }
+          $p = Start-Process dist\HIDFuser.exe -ArgumentList selftest -PassThru -WorkingDirectory $PWD
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); Write-Host "TIMEOUT (probably an error dialog)" }
+          if (Test-Path $env:TEMP\HIDFuser_error.log) { Get-Content $env:TEMP\HIDFuser_error.log }
+          if (-not (Test-Path selftest.txt)) { throw "selftest failed" }
           Get-Content selftest.txt
       - uses: actions/upload-artifact@v4
         with: { name: HIDFuser-exe, path: dist/HIDFuser.exe }
