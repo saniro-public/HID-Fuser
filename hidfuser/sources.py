@@ -157,8 +157,30 @@ def _load_sdl3():
     lib.SDL_RumbleGamepadTriggers.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16, ctypes.c_uint32]
     lib.SDL_RumbleGamepadTriggers.restype = ctypes.c_bool
 
+    lib.SDL_OpenJoystick.argtypes = [ctypes.c_uint32]
+    lib.SDL_OpenJoystick.restype = ctypes.c_void_p
+    lib.SDL_CloseJoystick.argtypes = [ctypes.c_void_p]
+    lib.SDL_CloseJoystick.restype = None
+    for fn in ("SDL_GetNumJoystickButtons", "SDL_GetNumJoystickAxes", "SDL_GetNumJoystickHats"):
+        getattr(lib, fn).argtypes = [ctypes.c_void_p]
+        getattr(lib, fn).restype = ctypes.c_int
+    lib.SDL_GetJoystickButton.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.SDL_GetJoystickButton.restype = ctypes.c_bool
+    lib.SDL_GetJoystickAxis.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.SDL_GetJoystickAxis.restype = ctypes.c_int16
+    lib.SDL_GetJoystickHat.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.SDL_GetJoystickHat.restype = ctypes.c_uint8
+    lib.SDL_RumbleJoystick.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16, ctypes.c_uint32]
+    lib.SDL_RumbleJoystick.restype = ctypes.c_bool
+
     _sdl = lib
     return lib
+
+
+def _is_noise_joystick(d):
+    """Unmapped joysticks that are clearly not controllers (keyboards/mice report as joysticks rarely)."""
+    n = d["name"].lower()
+    return any(w in n for w in ("keyboard", "mouse", "touchpad", "consumer control"))
 
 
 def init(force_reinit=False):
@@ -282,7 +304,8 @@ def list_devices(include_virtual=False):
 
 def find_device(spec, require_gyro=False):
     """Find a physical SDL3 gamepad matching spec (dict with vid/pid/path/match or name substring)."""
-    devs = [d for d in list_devices(include_virtual=False) if d["is_gamepad"]]
+    devs = [d for d in list_devices(include_virtual=False) if d["is_gamepad"] or not _is_noise_joystick(d)]
+    devs.sort(key=lambda d: not d["is_gamepad"])
     if require_gyro:
         devs = [d for d in devs if d["has_gyro"]]
     if not devs:
@@ -377,6 +400,80 @@ class SdlPad:
         if self.gc:
             self.lib.SDL_CloseGamepad(self.gc)
             self.gc = None
+
+
+class SdlJoystickPad:
+    """Fallback for native-HID controllers SDL has no gamepad mapping for (e.g. custom firmware).
+    Uses the raw SDL joystick interface with a conventional layout guess."""
+
+    # raw button index -> normalized key (XInput-like order, extras become paddles/C/Z)
+    _BTNS = ["a", "b", "x", "y", "lb", "rb", "back", "start", "ls", "rs", "guide",
+             "rp1", "lp1", "rp2", "lp2", "c", "z", "misc", "touchpad"]
+
+    def __init__(self, dev_info):
+        self.lib = _load_sdl3()
+        self.jid = dev_info["jid"]
+        self.js = self.lib.SDL_OpenJoystick(self.jid)
+        if not self.js:
+            err = self.lib.SDL_GetError()
+            raise RuntimeError("Failed to open joystick '%s': %s" % (
+                dev_info.get("name"), err.decode(errors="replace") if err else "unknown"))
+        self.name = dev_info["name"]
+        self.vid = dev_info.get("vid", 0)
+        self.pid = dev_info.get("pid", 0)
+        self.path = dev_info.get("path", "")
+        self.has_gyro = False
+        self.has_accel = False
+        self.nb = self.lib.SDL_GetNumJoystickButtons(self.js)
+        self.na = self.lib.SDL_GetNumJoystickAxes(self.js)
+        self.nh = self.lib.SDL_GetNumJoystickHats(self.js)
+
+    def _axis(self, i):
+        if i >= self.na:
+            return 0.0
+        return max(-1.0, min(1.0, int(self.lib.SDL_GetJoystickAxis(self.js, i)) / 32767.0))
+
+    def _trig(self, i):
+        if i >= self.na:
+            return 0.0
+        v = int(self.lib.SDL_GetJoystickAxis(self.js, i)) / 32767.0
+        return max(0.0, min(1.0, (v + 1.0) / 2.0))
+
+    def read_pad(self, s: State, deadzone: float = 0.0):
+        for i, key in enumerate(self._BTNS):
+            s.buttons[key] = bool(i < self.nb and self.lib.SDL_GetJoystickButton(self.js, i))
+        up = down = left = right = False
+        if self.nh > 0:
+            h = int(self.lib.SDL_GetJoystickHat(self.js, 0))
+            up, right, down, left = bool(h & 1), bool(h & 2), bool(h & 4), bool(h & 8)
+        s.buttons["up"], s.buttons["down"], s.buttons["left"], s.buttons["right"] = up, down, left, right
+        lx, ly = self._axis(0), -self._axis(1)
+        rx, ry = self._axis(2), -self._axis(3)
+        if deadzone > 0.0:
+            if (lx * lx + ly * ly) ** 0.5 < deadzone:
+                lx = ly = 0.0
+            if (rx * rx + ry * ry) ** 0.5 < deadzone:
+                rx = ry = 0.0
+        s.lx, s.ly, s.rx, s.ry = lx, ly, rx, ry
+        s.lt, s.rt = self._trig(4), self._trig(5)
+
+    def read_motion(self):
+        return None, None
+
+    def send_rumble(self, low16, high16, lt16=0, rt16=0):
+        try:
+            self.lib.SDL_RumbleJoystick(self.js, int(low16) & 0xFFFF, int(high16) & 0xFFFF, 200)
+        except Exception:
+            pass
+
+    def close(self):
+        if self.js:
+            self.lib.SDL_CloseJoystick(self.js)
+            self.js = None
+
+
+def open_pad(dev_info):
+    return SdlPad(dev_info) if dev_info.get("is_gamepad") else SdlJoystickPad(dev_info)
 
 
 class RawHidGyro:

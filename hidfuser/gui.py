@@ -31,7 +31,7 @@ def probe_devices():
     sdl_vid_pids = set()
 
     for d in sdl_devs:
-        if not d["is_gamepad"]:
+        if not d["is_gamepad"] and sources._is_noise_joystick(d):
             continue
         vid, pid = d["vid"], d["pid"]
         if vid or pid:

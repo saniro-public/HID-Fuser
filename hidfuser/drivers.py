@@ -370,6 +370,70 @@ def recover_orphan_hiding():
         pass
 
 
+DISABLED_FILE = os.path.join(tempfile.gettempdir(), "HIDFuser_disabled_nodes.json")
+
+
+def _cfgmgr():
+    cm = ctypes.windll.cfgmgr32
+    cm.CM_Locate_DevNodeW.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.LPCWSTR, wintypes.ULONG]
+    cm.CM_Locate_DevNodeW.restype = wintypes.DWORD
+    cm.CM_Disable_DevNode.argtypes = [wintypes.DWORD, wintypes.ULONG]
+    cm.CM_Disable_DevNode.restype = wintypes.DWORD
+    cm.CM_Enable_DevNode.argtypes = [wintypes.DWORD, wintypes.ULONG]
+    cm.CM_Enable_DevNode.restype = wintypes.DWORD
+    return cm
+
+
+def _enable_nodes(ids):
+    cm = _cfgmgr()
+    for inst in ids:
+        dn = wintypes.DWORD(0)
+        if cm.CM_Locate_DevNodeW(ctypes.byref(dn), inst, 0) == 0:
+            cm.CM_Enable_DevNode(dn.value, 0)
+
+
+def recover_disabled_nodes():
+    """Re-enable any HID nodes left disabled by a crashed session."""
+    if sys.platform != "win32" or not os.path.exists(DISABLED_FILE):
+        return
+    try:
+        ids = json.load(open(DISABLED_FILE, "r"))
+        _enable_nodes(ids)
+        os.remove(DISABLED_FILE)
+    except Exception:
+        pass
+
+
+def replug_instances(instance_ids, log=print):
+    """Software-replug HID nodes (disable -> enable) so handles opened before HidHide blacklisted
+    them (e.g. by an already running Steam) are closed; reopen attempts are then denied."""
+    if sys.platform != "win32" or not instance_ids:
+        return
+    import time
+    cm = _cfgmgr()
+    try:
+        with open(DISABLED_FILE, "w") as f:
+            json.dump(list(instance_ids), f)
+    except Exception:
+        pass
+    try:
+        for inst in instance_ids:
+            dn = wintypes.DWORD(0)
+            if cm.CM_Locate_DevNodeW(ctypes.byref(dn), inst, 0) != 0:
+                continue
+            r = cm.CM_Disable_DevNode(dn.value, 0)
+            if r != 0:
+                log("PnP disable failed for %s (code %d; run as Administrator)" % (inst, r))
+        time.sleep(0.35)
+    finally:
+        _enable_nodes(instance_ids)
+        time.sleep(0.6)
+        try:
+            os.remove(DISABLED_FILE)
+        except Exception:
+            pass
+
+
 class Hider:
     """Cloaks physical input HID devices from Steam/games while keeping our process whitelisted
     and leaving virtual HIDMaestro devices completely visible."""
@@ -380,13 +444,16 @@ class Hider:
         self.added = []
         self.was_active = False
 
-    def start(self):
+    def start(self, replug=True):
+        """Blacklist physical HID nodes, then bounce them so apps that already hold open handles
+        (Steam) lose them and are denied on reopen. Returns a human readable status string."""
         if sys.platform != "win32":
-            return
+            return "HidHide unavailable on this OS"
         with _HidHideDevice() as hh:
             if not hh.available:
-                self.log("HidHide driver not active yet (reboot once if just installed); physical pads not hidden.")
-                return
+                msg = "HidHide driver not active yet (reboot once if just installed) - physical pads NOT hidden."
+                self.log(msg)
+                return msg
             try:
                 nt_exe = _current_nt_image_path()
                 if nt_exe:
@@ -399,11 +466,13 @@ class Hider:
                 bl = hh.get_blacklist()
                 existing = {x.upper() for x in bl}
                 self.was_active = hh.get_active()
+                new_nodes = []
                 for inst in targets:
                     if inst.upper() not in existing:
                         bl.append(inst)
                         existing.add(inst.upper())
                         self.added.append(inst)
+                        new_nodes.append(inst)
 
                 if targets:
                     hh.set_blacklist(bl)
@@ -413,9 +482,22 @@ class Hider:
                             json.dump({"added": self.added, "was_active": self.was_active}, f)
                     except Exception:
                         pass
-                self.log("HidHide: cloaked %d physical HID interface(s) from other apps" % len(targets))
+                ok_active = hh.get_active()
+                got = {x.upper() for x in hh.get_blacklist()}
+                hidden = [t for t in targets if t.upper() in got]
+                if replug and hidden:
+                    replug_instances(hidden, self.log)
+                msg = "HidHide: %s, %d/%d physical HID node(s) hidden%s" % (
+                    "ACTIVE" if ok_active else "NOT ACTIVE", len(hidden), len(targets),
+                    ", replugged for Steam" if (replug and hidden) else "")
+                if not targets:
+                    msg += " (no matching HID nodes found)"
+                self.log(msg)
+                return msg
             except Exception as e:
-                self.log("HidHide warning: %s" % e)
+                msg = "HidHide warning: %s" % e
+                self.log(msg)
+                return msg
 
     def stop(self):
         if sys.platform != "win32":

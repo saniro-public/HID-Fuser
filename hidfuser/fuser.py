@@ -27,7 +27,7 @@ class Fuser:
                 "Pad device '%s' not found. Click 'Refresh devices' and pick a connected controller."
                 % (c["pad"].get("match") or "?")
             )
-        self.pad = sources.SdlPad(pad_info)
+        self.pad = sources.open_pad(pad_info)
 
         gcfg = c["gyro"]
         self.gyro = None
@@ -48,19 +48,32 @@ class Fuser:
                 if gyro_dev["jid"] == pad_info["jid"]:
                     self.gyro = self.pad
                 else:
-                    self.gyro = sources.SdlPad(gyro_dev)
+                    self.gyro = sources.open_pad(gyro_dev)
                 self.gyro_info = {
                     "name": self.gyro.name,
                     "vid": self.gyro.vid,
                     "pid": self.gyro.pid,
                 }
 
-        if self.gyro is None or (isinstance(self.gyro, sources.SdlPad) and not self.gyro.has_gyro):
+        if self.gyro is None or (getattr(self.gyro, 'has_gyro', None) is False):
             self.log("WARNING: selected gyro source has no active gyro; falling back to pad's own gyro (if any).")
             self.gyro = self.pad
             self.gyro_info = {"name": self.pad.name, "vid": self.pad.vid, "pid": self.pad.pid}
 
         self.pad_info = {"name": self.pad.name, "vid": self.pad.vid, "pid": self.pad.pid}
+
+    def _close_inputs(self):
+        if self.gyro is not None and self.gyro is not self.pad:
+            try:
+                self.gyro.close()
+            except Exception:
+                pass
+        if self.pad is not None:
+            try:
+                self.pad.close()
+            except Exception:
+                pass
+        self.pad = self.gyro = None
 
     def _open_output(self):
         out_key = outputs.normalize_output_key(self.cfg.get("output", "dualsense-edge"))
@@ -105,9 +118,11 @@ class Fuser:
                     s.buttons[src] = False
 
     def run(self):
+        drivers.recover_disabled_nodes()
         sources.init()
-        # 1. Open physical inputs first (before creating any virtual controller)
+        # 1. Probe physical inputs to learn their VID/PID
         self._resolve_inputs()
+        self.hid_status = ""
         try:
             # 2. Cloak physical HID interfaces from Steam/games (our exe is whitelisted,
             #    and virtual HIDMaestro nodes are excluded by hardware ID)
@@ -116,7 +131,13 @@ class Fuser:
                 (self.gyro_info["vid"], self.gyro_info["pid"]),
             ]
             self.hider = drivers.Hider(vid_pids, log=self.log)
-            self.hider.start()
+            # Close our handles, hide + replug the physical nodes (drops Steam's already-open
+            # handles), then reopen them as the only whitelisted reader.
+            self._close_inputs()
+            self.hid_status = self.hider.start(replug=bool(self.cfg.get("replug", True))) or ""
+            sources.init(force_reinit=True)
+            time.sleep(0.4)
+            self._resolve_inputs()
 
             # 3. Create virtual fused controller
             self._open_output()
@@ -125,12 +146,14 @@ class Fuser:
                 % (self.pad.name, self.gyro.name, self.out.display_name)
             )
 
+            self.out.prime(s0 := State())
             rate = max(60, min(1000, int(self.cfg.get("rate_hz", 500))))
             period = 1.0 / rate
             dz = float(self.cfg.get("deadzone", 0.0))
             rumble_on = bool(self.cfg.get("rumble_passthrough", True))
             s = State()
             preview_tick = 0
+            last_diag = 0.0
 
             while not self.stop_evt.is_set():
                 t0 = time.perf_counter()
@@ -145,6 +168,14 @@ class Fuser:
                     s.accel = ac
 
                 self.out.send(s)
+
+                now = time.perf_counter()
+                if now - last_diag > 2.0:
+                    last_diag = now
+                    try:
+                        self.log("%s | %s" % (self.hid_status, self.out.diagnostics()))
+                    except Exception:
+                        pass
 
                 if rumble_on:
                     rum = self.out.poll_rumble()

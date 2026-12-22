@@ -14,6 +14,7 @@ public static unsafe class Exports
     private const int MODE_FLYDIGI_V2 = 1;
     private const int MODE_SINPUT = 2;
     private const int MODE_EXTRACTED = 3;
+    private const int MODE_SONY = 4;
 
     // Extra Flydigi V2 button bits passed in extraButtons
     private const uint EXTRA_C      = 1u << 0;
@@ -44,6 +45,17 @@ public static unsafe class Exports
         public ushort RumbleHigh;
         public ushort RumbleLeftTrig;
         public ushort RumbleRightTrig;
+        public bool IsEdge;
+        public readonly byte[] Sony = new byte[64];
+        public byte SonySeq;
+        public uint SonyCounter;
+        public byte SonyTpId;
+        public bool SonyTpWasDown;
+        public ulong Noise = 0x9E3779B97F4A7C15UL;
+        public readonly Stopwatch Clock = Stopwatch.StartNew();
+        public long Frames;
+        public long HostOutputs;
+        public long HostFeatureReads;
     }
 
     private static readonly object s_lock = new();
@@ -300,6 +312,18 @@ public static unsafe class Exports
 
         slot.Controller.OutputReceived += (_, pkt) =>
         {
+            Interlocked.Increment(ref slot.HostOutputs);
+            if (slot.Mode == MODE_SONY && pkt.Source == HMOutputSource.HidOutput && pkt.Data.Length >= 4)
+            {
+                var sd = pkt.Data.Span;
+                int o = (sd.Length >= 5 && sd[0] == 0x02) ? 1 : 0;
+                if ((sd[o] & 0x03) != 0)
+                {
+                    slot.RumbleHigh = (ushort)(sd[o + 2] * 257);
+                    slot.RumbleLow  = (ushort)(sd[o + 3] * 257);
+                    slot.RumbleDirty = 1;
+                }
+            }
             if (pkt.Source == HMOutputSource.XInput && pkt.Data.Length >= 4)
             {
                 var d = pkt.Data.Span;
@@ -326,6 +350,10 @@ public static unsafe class Exports
         };
     }
 
+    private static int ModeForProfile(string id) =>
+        (string.Equals(id, "dualsense-edge", StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(id, "dualsense", StringComparison.OrdinalIgnoreCase)) ? MODE_SONY : MODE_STANDARD;
+
     private static int RegisterSlot(HMProfile profile, int mode, byte flydigiDeviceId = 130)
     {
         var ctrl = s_ctx!.CreateController(profile);
@@ -338,7 +366,13 @@ public static unsafe class Exports
             Mode = mode,
             FlydigiDeviceId = flydigiDeviceId,
         };
+        slot.IsEdge = string.Equals(profile.Id, "dualsense-edge", StringComparison.OrdinalIgnoreCase);
         AttachOutputHandlers(slot);
+        if (mode == MODE_SONY)
+        {
+            // SDL/Steam probe the device with a 16 ms read on arrival to detect 64-byte USB mode.
+            try { lock (slot.Sync) SubmitSony(slot, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1.0f, 0); } catch { }
+        }
         int h = s_nextHandle++;
         s_slots[h] = slot;
         return h;
@@ -376,7 +410,7 @@ public static unsafe class Exports
                 }
                 int mode = string.Equals(prof.Id, "sinput", StringComparison.OrdinalIgnoreCase)
                     ? MODE_SINPUT
-                    : MODE_STANDARD;
+                    : ModeForProfile(prof.Id);
                 return RegisterSlot(prof, mode);
             }
             catch (Exception ex)
@@ -401,20 +435,35 @@ public static unsafe class Exports
                 }
                 string prefName = ReadUtf8(preferredNameUtf8);
 
-                // 1. Flydigi V2 family (Vader 5 Pro / Apex 5 / Apex 6)
-                if (vid == 0x37D7 && pid == 0x2401)
+                // 1. Flydigi stock V2 vendor protocol ONLY if the live device really is vendor-only (0xFFA0).
+                //    Modified firmware that exposes a native HID gamepad is cloned from its real descriptor.
+                bool liveStandardPad = false, liveVendorOnly = false;
+                try
+                {
+                    foreach (var d in HMDeviceExtractor.ListDevices())
+                    {
+                        if (d.VendorId != vid || d.ProductId != pid) continue;
+                        if (d.DevicePath.Contains("hidmaestro", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (d.TopLevelUsagePage == 0x01 && (d.TopLevelUsage == 0x04 || d.TopLevelUsage == 0x05)) liveStandardPad = true;
+                        if (d.TopLevelUsagePage == 0xFFA0) liveVendorOnly = true;
+                    }
+                }
+                catch { }
+                bool useFlydigiStock = !liveStandardPad;
+                if (useFlydigiStock && vid == 0x37D7 && pid == 0x2401)
                 {
                     var p = BuildFlydigiV2Profile("flydigi-vader-5-pro",
                         string.IsNullOrWhiteSpace(prefName) ? "Flydigi Vader 5 Pro" : prefName, 0x2401);
                     return RegisterSlot(p, MODE_FLYDIGI_V2, 130);
                 }
-                if (vid == 0x37D7 && (pid == 0x2501 || pid == 0x2502))
+                if (useFlydigiStock && vid == 0x37D7 && (pid == 0x2501 || pid == 0x2502))
                 {
                     byte devId = pid == 0x2502 ? (byte)133 : (byte)128;
                     var p = BuildFlydigiV2Profile("flydigi-apex-v2",
                         string.IsNullOrWhiteSpace(prefName) ? "Flydigi Apex 5" : prefName, pid);
                     return RegisterSlot(p, MODE_FLYDIGI_V2, devId);
                 }
+                bool skipCatalog = liveStandardPad && vid == 0x37D7;
 
                 // 2. SInput (OpenPuck / nRF52840 SInput firmware)
                 if (vid == 0x2E8A && pid == 0x10C6)
@@ -442,10 +491,10 @@ public static unsafe class Exports
                         bestCatalog = p;
                     }
                 }
-                if (bestCatalog != null)
+                if (bestCatalog != null && !skipCatalog)
                 {
                     int mode = string.Equals(bestCatalog.Id, "sinput", StringComparison.OrdinalIgnoreCase)
-                        ? MODE_SINPUT : MODE_STANDARD;
+                        ? MODE_SINPUT : ModeForProfile(bestCatalog.Id);
                     return RegisterSlot(bestCatalog, mode);
                 }
 
@@ -511,7 +560,11 @@ public static unsafe class Exports
             sb.Append(",\"name\":"); AppendJsonEscaped(sb, p.Name);
             sb.Append($",\"vid\":{p.VendorId},\"pid\":{p.ProductId}");
             sb.Append(",\"mode\":"); AppendJsonEscaped(sb, modeStr);
-            sb.Append($",\"inputReportSize\":{p.InputReportSize}}}");
+            sb.Append($",\"inputReportSize\":{p.InputReportSize}");
+            sb.Append($",\"frames\":{Interlocked.Read(ref slot.Frames)}");
+            sb.Append($",\"hostOutputs\":{Interlocked.Read(ref slot.HostOutputs)}");
+            sb.Append($",\"hostFeatureReads\":{Interlocked.Read(ref slot.HostFeatureReads)}");
+            sb.Append("}");
             return ReplaceUtf8Buf(ref s_infoJsonPtr, sb.ToString());
         }
     }
@@ -737,6 +790,100 @@ public static unsafe class Exports
         }
     }
 
+    private static void PutI16(byte[] r, int o, short v) { r[o] = (byte)v; r[o + 1] = (byte)(v >> 8); }
+    private static void PutU32(byte[] r, int o, uint v)
+    {
+        r[o] = (byte)v; r[o + 1] = (byte)(v >> 8); r[o + 2] = (byte)(v >> 16); r[o + 3] = (byte)(v >> 24);
+    }
+
+    private static byte Axis8(float v, bool invert)
+    {
+        if (invert) v = -v;
+        return (byte)Math.Clamp((int)MathF.Round((v + 1.0f) * 127.5f), 0, 255);
+    }
+
+    // Builds a hardware-faithful 64-byte DualSense (Edge) USB input report 0x01 and submits it
+    // through the extended-report path (no inputDefaults clobbering).
+    private static void SubmitSony(CtrlSlot s, uint m, byte hat,
+        float lx, float ly, float rx, float ry, float lt, float rt,
+        float dpsX, float dpsY, float dpsZ, float gX, float gY, float gZ)
+    {
+        var r = s.Sony;
+        Array.Clear(r, 0, r.Length);
+        r[0] = 0x01;
+        r[1] = Axis8(lx, false);
+        r[2] = Axis8(ly, true);
+        r[3] = Axis8(rx, false);
+        r[4] = Axis8(ry, true);
+        byte lt8 = ClampU8(lt * 255.0f), rt8 = ClampU8(rt * 255.0f);
+        r[5] = lt8; r[6] = rt8;
+        r[7] = unchecked(s.SonySeq++);
+
+        byte h = hat == 0 || hat > 8 ? (byte)8 : (byte)(hat - 1);
+        byte b8 = h;
+        if ((m & (1u << 2)) != 0) b8 |= 0x10; // X  -> Square
+        if ((m & (1u << 0)) != 0) b8 |= 0x20; // A  -> Cross
+        if ((m & (1u << 1)) != 0) b8 |= 0x40; // B  -> Circle
+        if ((m & (1u << 3)) != 0) b8 |= 0x80; // Y  -> Triangle
+        r[8] = b8;
+
+        byte b9 = 0;
+        if ((m & (1u << 4)) != 0) b9 |= 0x01;  // L1
+        if ((m & (1u << 5)) != 0) b9 |= 0x02;  // R1
+        if (lt8 > 0) b9 |= 0x04;
+        if (rt8 > 0) b9 |= 0x08;
+        if ((m & (1u << 6)) != 0) b9 |= 0x10;  // Create (Back)
+        if ((m & (1u << 7)) != 0) b9 |= 0x20;  // Options (Start)
+        if ((m & (1u << 8)) != 0) b9 |= 0x40;  // L3
+        if ((m & (1u << 9)) != 0) b9 |= 0x80;  // R3
+        r[9] = b9;
+
+        bool tp = (m & (1u << 11)) != 0;
+        byte b10 = 0;
+        if ((m & (1u << 10)) != 0) b10 |= 0x01; // PS
+        if (tp) b10 |= 0x02;                    // touchpad click
+        if ((m & (1u << 15)) != 0) b10 |= 0x04; // mic mute
+        if (s.IsEdge)
+        {
+            if ((m & (1u << 17)) != 0) b10 |= 0x10; // Left Fn
+            if ((m & (1u << 16)) != 0) b10 |= 0x20; // Right Fn
+            if ((m & (1u << 14)) != 0) b10 |= 0x40; // Left back paddle
+            if ((m & (1u << 13)) != 0) b10 |= 0x80; // Right back paddle
+        }
+        r[10] = b10;
+
+        PutU32(r, 12, ++s.SonyCounter);
+
+        PutI16(r, 16, Clamp16(dpsX * 16.0f));
+        PutI16(r, 18, Clamp16(dpsY * 16.0f));
+        PutI16(r, 20, Clamp16(dpsZ * 16.0f));
+        PutI16(r, 22, Clamp16(gX * 8192.0f));
+        PutI16(r, 24, Clamp16(gY * 8192.0f));
+        PutI16(r, 26, Clamp16(gZ * 8192.0f));
+
+        uint ticks = unchecked((uint)(s.Clock.Elapsed.TotalSeconds * 3_000_000.0));
+        PutU32(r, 28, ticks);
+        r[32] = 0x18;
+
+        if (tp && !s.SonyTpWasDown) s.SonyTpId = (byte)((s.SonyTpId + 1) & 0x7F);
+        s.SonyTpWasDown = tp;
+        r[33] = (byte)((tp ? 0x00 : 0x80) | s.SonyTpId);
+        if (tp) { r[34] = 960 & 0xFF; r[35] = (byte)(((960 >> 8) & 0x0F) | ((540 & 0x0F) << 4)); r[36] = (byte)(540 >> 4); }
+        r[37] = 0x80;
+        r[42] = 0x09; r[43] = 0x09;
+        PutU32(r, 49, unchecked(ticks + 6000u));
+        r[53] = 0x2A; // battery 100%, state Full
+        r[54] = 0x08; // USB cable present
+
+        ulong x = s.Noise;
+        x ^= x >> 12; x ^= x << 25; x ^= x >> 27; s.Noise = x;
+        ulong n = unchecked(x * 0x2545F4914F6CDD1DUL) | 1UL;
+        for (int i = 0; i < 8; i++) r[56 + i] = (byte)(n >> (8 * i));
+
+        s.Controller.SubmitRawExtendedReport(r);
+        Interlocked.Increment(ref s.Frames);
+    }
+
     [UnmanagedCallersOnly(EntryPoint = "hm_submit_state")]
     public static int SubmitState(
         int handle,
@@ -784,6 +931,16 @@ public static unsafe class Exports
                 SubmitSInput(slot, btn, extraButtons, hmHat,
                     lx, ly, rx, ry, lt, rt,
                     dpsX, dpsY, dpsZ, gX, gY, gZ, timestampUs);
+                return 0;
+            }
+
+            if (slot.Mode == MODE_SONY)
+            {
+                lock (slot.Sync)
+                {
+                    SubmitSony(slot, hmButtons, hat, lx, ly, rx, ry, lt, rt,
+                        dpsX, dpsY, dpsZ, gX, gY, gZ);
+                }
                 return 0;
             }
 

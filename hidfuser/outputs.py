@@ -264,6 +264,19 @@ class MaestroOutput:
         if rc < 0:
             raise RuntimeError("SubmitState failed: %s" % last_error())
 
+    def prime(self, s):
+        self.send(s)
+
+    def diagnostics(self):
+        p = self.lib.hm_get_controller_info(self.handle)
+        if not p:
+            return ""
+        i = json.loads(p.decode(errors="replace"))
+        txt = "%s | frames %d, host output pkts %d" % (self.profile_id, i.get("frames", 0), i.get("hostOutputs", 0))
+        if self.mode == "catalog-profile" and "dualsense" in self.profile_id and i.get("hostOutputs", 0) == 0:
+            txt += " | Steam hasn't talked to it yet: Steam > Settings > Controller > enable PlayStation Support"
+        return txt
+
     def send_raw(self, raw_bytes):
         arr = (ctypes.c_uint8 * len(raw_bytes)).from_buffer_copy(raw_bytes)
         rc = self.lib.hm_submit_raw(self.handle, arr, len(raw_bytes))
