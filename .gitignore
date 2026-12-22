@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+drivers/
+build_tmp/
+build/
+dist/
+*.spec
+selftest.txt
+trace.txt
+boot.txt
