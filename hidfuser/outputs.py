@@ -1,8 +1,15 @@
 """Virtual output controllers (ViGEmBus via vgamepad)."""
 import time
-import vgamepad as vg
+import importlib
 
-C = vg.DS4_BUTTONS
+
+class _Lazy:
+    """Import vgamepad only when an output is created (it talks to the ViGEmBus driver on import)."""
+    def __getattr__(self, n):
+        return getattr(importlib.import_module("vgamepad"), n)
+
+
+vg = _Lazy()
 RAD_TO_DS4 = 16.0 * 180.0 / 3.14159265   # DS4 gyro: 16 LSB per deg/s (matches default calibration)
 ACCEL_TO_DS4 = 8192.0 / 9.80665          # 8192 LSB per g
 
@@ -49,21 +56,21 @@ class DS4Output:
         self.t0 = time.perf_counter()
     def send(self, s):
         rep = vg.DS4_REPORT_EX()
-        vg.api.DS4_REPORT_INIT(rep.Report)
+        importlib.import_module('vgamepad.api').DS4_REPORT_INIT(rep.Report)
         R = rep.Report
         b = s.buttons
         hat = {(0, 1): 0, (1, 1): 1, (1, 0): 2, (1, -1): 3, (0, -1): 4, (-1, -1): 5, (-1, 0): 6, (-1, 1): 7}
         dx = int(b["right"]) - int(b["left"]); dy = int(b["up"]) - int(b["down"])
         btn = hat.get((dx, dy), 8)
-        for k, bit in (("x", C.DS4_BUTTON_SQUARE), ("a", C.DS4_BUTTON_CROSS), ("b", C.DS4_BUTTON_CIRCLE),
-                       ("y", C.DS4_BUTTON_TRIANGLE), ("lb", C.DS4_BUTTON_SHOULDER_LEFT),
-                       ("rb", C.DS4_BUTTON_SHOULDER_RIGHT), ("back", C.DS4_BUTTON_SHARE),
-                       ("start", C.DS4_BUTTON_OPTIONS), ("ls", C.DS4_BUTTON_THUMB_LEFT),
-                       ("rs", C.DS4_BUTTON_THUMB_RIGHT)):
+        for k, bit in (("x", vg.DS4_BUTTONS.DS4_BUTTON_SQUARE), ("a", vg.DS4_BUTTONS.DS4_BUTTON_CROSS), ("b", vg.DS4_BUTTONS.DS4_BUTTON_CIRCLE),
+                       ("y", vg.DS4_BUTTONS.DS4_BUTTON_TRIANGLE), ("lb", vg.DS4_BUTTONS.DS4_BUTTON_SHOULDER_LEFT),
+                       ("rb", vg.DS4_BUTTONS.DS4_BUTTON_SHOULDER_RIGHT), ("back", vg.DS4_BUTTONS.DS4_BUTTON_SHARE),
+                       ("start", vg.DS4_BUTTONS.DS4_BUTTON_OPTIONS), ("ls", vg.DS4_BUTTONS.DS4_BUTTON_THUMB_LEFT),
+                       ("rs", vg.DS4_BUTTONS.DS4_BUTTON_THUMB_RIGHT)):
             if b[k]:
                 btn |= bit
-        if s.lt > 0.5: btn |= C.DS4_BUTTON_TRIGGER_LEFT
-        if s.rt > 0.5: btn |= C.DS4_BUTTON_TRIGGER_RIGHT
+        if s.lt > 0.5: btn |= vg.DS4_BUTTONS.DS4_BUTTON_TRIGGER_LEFT
+        if s.rt > 0.5: btn |= vg.DS4_BUTTONS.DS4_BUTTON_TRIGGER_RIGHT
         R.wButtons = btn
         special = 0
         if b["guide"]: special |= vg.DS4_SPECIAL_BUTTONS.DS4_SPECIAL_BUTTON_PS
