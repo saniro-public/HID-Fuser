@@ -5,50 +5,18 @@ from .fuser import Fuser
 CFG = "config.json"
 
 
-def gui(cfg):
-    import tkinter as tk
-    from tkinter import ttk
-    import threading
-    sources.init()
-    names = [n for _, n, gc in sources.list_devices() if gc] or ["(none)"]
-    root = tk.Tk(); root.title("HID Fuser")
-    vars_ = {k: tk.StringVar(value=v) for k, v in
-             (("pad", cfg["pad"]["match"]), ("gyro", cfg["gyro"]["match"]), ("output", cfg["output"]))}
-    for r, (label, key, vals) in enumerate((("Buttons/sticks from", "pad", names),
-                                            ("Gyro from", "gyro", names),
-                                            ("Fused output as", "output", ["ds4", "x360"]))):
-        ttk.Label(root, text=label).grid(row=r, column=0, padx=6, pady=4, sticky="w")
-        ttk.Combobox(root, textvariable=vars_[key], values=vals, width=40,
-                     state="readonly" if key == "output" else "normal").grid(row=r, column=1, padx=6)
-    status = tk.StringVar(value="Stopped")
-    ttk.Label(root, textvariable=status).grid(row=4, column=0, columnspan=2)
-    st = {"f": None}
-
-    def start():
-        stop()
-        cfg["pad"]["match"], cfg["gyro"]["match"], cfg["output"] = (vars_[k].get() for k in ("pad", "gyro", "output"))
-        config.save(cfg, CFG)
-        f = Fuser(cfg, log=lambda m: status.set(m)); st["f"] = f
-        def go():
-            try: f.run()
-            except Exception as e: status.set("Error: %s" % e)
-        threading.Thread(target=go, daemon=True).start()
-
-    def stop():
-        if st["f"]: st["f"].stop_evt.set()
-        status.set("Stopped")
-    ttk.Button(root, text="Start", command=start).grid(row=3, column=0, pady=8)
-    ttk.Button(root, text="Stop", command=stop).grid(row=3, column=1, pady=8)
-    root.mainloop(); stop()
-
-
 def main():
     ap = argparse.ArgumentParser(prog="hidfuser")
-    ap.add_argument("cmd", choices=["list", "run", "gui"], nargs="?", default="gui")
+    ap.add_argument("cmd", choices=["list", "run", "gui", "selftest"], nargs="?", default="gui")
     ap.add_argument("-c", "--config", default=CFG)
     ap.add_argument("-o", "--output", choices=["ds4", "x360"])
     a = ap.parse_args()
-    if sys.platform == "win32" and a.cmd != "list":
+    if a.cmd == "selftest":
+        import vgamepad, hid, tkinter  # noqa: F401  (import check)
+        sources.init()
+        open("selftest.txt", "w").write("OK %d devices" % len(sources.list_devices()))
+        return
+    if sys.platform == "win32" and a.cmd not in ("list",):
         from . import drivers
         if drivers.ensure_drivers():
             print("HidHide was just installed; if devices are not hidden, reboot once.")
@@ -62,8 +30,26 @@ def main():
         try: Fuser(cfg).run()
         except KeyboardInterrupt: pass
     else:
-        gui(cfg)
+        from .gui import run_gui
+        run_gui(cfg, a.config)
+
+
+def safe_main():
+    import traceback, tempfile, os
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException:
+        tb = traceback.format_exc()
+        path = os.path.join(tempfile.gettempdir(), "HIDFuser_error.log")
+        open(path, "w").write(tb)
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, tb[-1500:] + "\n\nSaved to " + path, "HID Fuser crashed", 0x10)
+        except Exception:
+            print(tb)
 
 
 if __name__ == "__main__":
-    main()
+    safe_main()
