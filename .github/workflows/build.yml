@@ -5,11 +5,18 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    permissions: { contents: write }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
+      - name: Download driver installers to bundle
+        shell: bash
+        run: |
+          mkdir drivers
+          curl -L -o drivers/ViGEmBus_Setup.exe https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe
+          curl -L -o drivers/HidHide_Setup.exe https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe
       - run: pip install -r requirements.txt pyinstaller
-      - run: pyinstaller --onefile --name HIDFuser --collect-all sdl2 --collect-all vgamepad --collect-all hid run.py
+      - run: pyinstaller --onefile --uac-admin --name HIDFuser --add-data "drivers;drivers" --collect-all sdl2 --collect-all vgamepad --collect-all hid run.py
       - uses: actions/upload-artifact@v4
         with: { name: HIDFuser-exe, path: dist/HIDFuser.exe }

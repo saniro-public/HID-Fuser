@@ -1,5 +1,5 @@
 import time, threading
-from . import sources, outputs
+from . import sources, outputs, drivers
 from .state import State
 
 PADDLES = ["p1", "p2", "p3", "p4"]
@@ -41,6 +41,9 @@ class Fuser:
 
     def run(self):
         sources.init()
+        self.hider = drivers.Hider([self.cfg["pad"]["match"], self.cfg["gyro"]["match"]], self.log)
+        self.hider.start()          # hide physical devices before Steam sees them
+        sources.sdl2.SDL_Quit(); sources.init()
         self._open()
         period = 1.0 / self.cfg["rate_hz"]
         pm = self.cfg["paddle_map"]
@@ -62,3 +65,4 @@ class Fuser:
                 time.sleep(max(0, period - (time.perf_counter() - t)))
         finally:
             self.out.close()
+            self.hider.stop()

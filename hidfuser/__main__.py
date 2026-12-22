@@ -48,6 +48,10 @@ def main():
     ap.add_argument("-c", "--config", default=CFG)
     ap.add_argument("-o", "--output", choices=["ds4", "x360"])
     a = ap.parse_args()
+    if sys.platform == "win32" and a.cmd != "list":
+        from . import drivers
+        if drivers.ensure_drivers():
+            print("HidHide was just installed; if devices are not hidden, reboot once.")
     cfg = config.load(a.config)
     if a.output: cfg["output"] = a.output
     if a.cmd == "list":
