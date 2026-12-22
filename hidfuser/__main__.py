@@ -12,8 +12,13 @@ def main():
     ap.add_argument("-o", "--output", choices=["ds4", "x360"])
     a = ap.parse_args()
     if a.cmd == "selftest":
-        import vgamepad, hid, tkinter  # noqa: F401  (import check)
-        sources.init()
+        def t(m): open("trace.txt", "a").write(m + "\n")
+        t("start")
+        import tkinter; t("tkinter")
+        import hid; t("hid")
+        import sdl2; t("sdl2")
+        sources.init(); t("sdl init")
+        import vgamepad; t("vgamepad")
         open("selftest.txt", "w").write("OK %d devices" % len(sources.list_devices()))
         return
     if sys.platform == "win32" and a.cmd not in ("list",):
