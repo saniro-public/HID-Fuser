@@ -690,7 +690,7 @@ public static unsafe class XboxGip
         }
     }
 
-    private static bool SendHeartbeat(IntPtr device, ulong target)
+    private static bool SendHeartbeat(IntPtr device, ulong target, byte seq)
     {
         IntPtr buf = VirtualAlloc(IntPtr.Zero, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (buf == IntPtr.Zero) return false;
@@ -703,7 +703,7 @@ public static unsafe class XboxGip
         try
         {
             byte* p = (byte*)buf;
-            GipHeader hdr = new() { Device = target, Command = 0x0F, Length = 2 };
+            GipHeader hdr = new() { Device = target, Command = 0x0F, Sequence = seq, Length = 2 };
             *(GipHeader*)p = hdr;
             p[20] = 0xF2;
             p[21] = 0x00;
@@ -931,6 +931,8 @@ public static unsafe class XboxGip
             long nextHeartbeat = 0;
             ulong fallbackTarget = 0;
             ushort fallbackPid = 0;
+            byte hbSeq = 1;
+            int hbFails = 0;
 
             if (directSlot != null)
             {
@@ -1025,8 +1027,18 @@ public static unsafe class XboxGip
                 }
                 if (target != 0 && now >= nextHeartbeat)
                 {
-                    if (!SendHeartbeat(device, target))
-                        break;
+                    byte seq = hbSeq++;
+                    if (hbSeq == 0) hbSeq = 1;
+                    if (SendHeartbeat(device, target, seq))
+                    {
+                        hbFails = 0;
+                    }
+                    else
+                    {
+                        hbFails++;
+                        if (hbFails >= 5)
+                            break;
+                    }
                     nextHeartbeat = now + 300;
                 }
             }
@@ -1179,7 +1191,7 @@ public static unsafe class XboxGip
             string pipePath = @"\\.\pipe\" + s_svcPipeName;
             pipe = CreateNamedPipeW(
                 pipePath, PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, ref sa);
+                PIPE_TYPE_BYTE | PIPE_WAIT, 1, 65536, 4096, 0, ref sa);
             if (pipe == INVALID_HANDLE_VALUE || pipe == IntPtr.Zero)
             {
                 exitCode = 2;
@@ -1250,7 +1262,7 @@ public static unsafe class XboxGip
                             if (WriteFile(pipe, fp, (uint)frame.Length, out written, &wop) != 0)
                                 return;
                             if (Marshal.GetLastWin32Error() == ERROR_IO_PENDING &&
-                                FinishOverlapped(pipe, &wop, 500, out written) && written == frame.Length)
+                                FinishOverlapped(pipe, &wop, 2000, out written) && written == frame.Length)
                                 return;
                             pipeAlive = false;
                         }
