@@ -199,10 +199,23 @@ public static unsafe class XboxGip
         public float Ax, Ay, Az;
         public uint ExtraMask;
         public float Lt, Rt;
+        public int HasPad;
+        public int PadPackets;
+        public uint PadButtons;
+        public float PadLx, PadLy, PadRx, PadRy;
+        public float PadLt, PadRt;
+        public long LastHighResPadTick;
+        public long LastTelemetryTick;
         public string Status = "Initializing Xbox GIP...";
         public readonly object Sync = new();
         public Thread? Worker;
     }
+
+    public static string StagedBrokerPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+        "HIDFuser", "broker", "GipBroker.exe");
+
+    private static string s_lastSvcErr = "";
 
     // ── Win32 imports ──
 
@@ -690,7 +703,7 @@ public static unsafe class XboxGip
         }
     }
 
-    private static bool SendHeartbeat(IntPtr device, ulong target, byte seq)
+    private static bool SendGipCmd0F(IntPtr device, ulong target, bool beginSession)
     {
         IntPtr buf = VirtualAlloc(IntPtr.Zero, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (buf == IntPtr.Zero) return false;
@@ -703,16 +716,15 @@ public static unsafe class XboxGip
         try
         {
             byte* p = (byte*)buf;
-            GipHeader hdr = new() { Device = target, Command = 0x0F, Sequence = seq, Length = 2 };
+            uint len = beginSession ? 1u : 2u;
+            GipHeader hdr = new() { Device = target, Command = 0x0F, Flags = 0, Sequence = 0, Padding = 0, Length = len, Reserved = 0 };
             *(GipHeader*)p = hdr;
             p[20] = 0xF2;
-            p[21] = 0x00;
+            if (!beginSession) p[21] = 0x00;
             NativeOverlapped op = new() { hEvent = ev };
             uint transferred = 0;
-            int started = WriteFile(device, p, 22, out transferred, &op);
-            if (started != 0)
-                return true;
-            if (Marshal.GetLastWin32Error() != ERROR_IO_PENDING)
+            int started = WriteFile(device, p, 20u + len, out transferred, &op);
+            if (started == 0 && Marshal.GetLastWin32Error() != ERROR_IO_PENDING)
                 return false;
             return FinishOverlapped(device, &op, 1000, out _);
         }
@@ -856,6 +868,53 @@ public static unsafe class XboxGip
         return INVALID_HANDLE_VALUE;
     }
 
+    private static float Axis8ToNorm(byte b) =>
+        b < 128 ? Math.Clamp((b - 128) / 128.0f, -1.0f, 1.0f) : Math.Clamp((b - 128) / 127.0f, -1.0f, 1.0f);
+
+    private static void DecodePad20(GipSlot slot, byte* payload, uint len)
+    {
+        if (len < 14) return;
+        ushort b = *(ushort*)payload;
+        ushort lt10 = *(ushort*)(payload + 2);
+        ushort rt10 = *(ushort*)(payload + 4);
+        if (lt10 > 1023 || rt10 > 1023) return;
+        short lx = *(short*)(payload + 6);
+        short ly = *(short*)(payload + 8);
+        short rx = *(short*)(payload + 10);
+        short ry = *(short*)(payload + 12);
+
+        uint std = 0;
+        if ((b & 0x0010) != 0) std |= 1u << 0;  // a
+        if ((b & 0x0020) != 0) std |= 1u << 1;  // b
+        if ((b & 0x0040) != 0) std |= 1u << 2;  // x
+        if ((b & 0x0080) != 0) std |= 1u << 3;  // y
+        if ((b & 0x1000) != 0) std |= 1u << 4;  // lb
+        if ((b & 0x2000) != 0) std |= 1u << 5;  // rb
+        if ((b & 0x0008) != 0) std |= 1u << 6;  // back (View)
+        if ((b & 0x0004) != 0) std |= 1u << 7;  // start (Menu)
+        if ((b & 0x4000) != 0) std |= 1u << 8;  // ls
+        if ((b & 0x8000) != 0) std |= 1u << 9;  // rs
+        if ((b & 0x0100) != 0) std |= 1u << 10; // up
+        if ((b & 0x0200) != 0) std |= 1u << 11; // down
+        if ((b & 0x0400) != 0) std |= 1u << 12; // left
+        if ((b & 0x0800) != 0) std |= 1u << 13; // right
+
+        const uint HighBitsMask = 0xFC000u; // bits 14..19
+        lock (slot.Sync)
+        {
+            slot.PadButtons = (slot.PadButtons & HighBitsMask) | std;
+            slot.PadLx = Math.Clamp(lx / 32767.0f, -1.0f, 1.0f);
+            slot.PadLy = Math.Clamp(ly / 32767.0f, -1.0f, 1.0f);
+            slot.PadRx = Math.Clamp(rx / 32767.0f, -1.0f, 1.0f);
+            slot.PadRy = Math.Clamp(ry / 32767.0f, -1.0f, 1.0f);
+            slot.PadLt = lt10 / 1023.0f;
+            slot.PadRt = rt10 / 1023.0f;
+            slot.HasPad = 1;
+            slot.PadPackets++;
+            slot.LastHighResPadTick = Environment.TickCount64;
+        }
+    }
+
     private static void DecodeTelemetry(GipSlot slot, byte* payload)
     {
         short rawGx = (short)(payload[13] | (payload[14] << 8));
@@ -873,8 +932,42 @@ public static unsafe class XboxGip
         if ((payload[53] & 0x02) != 0) ex |= 1u << 4; // misc (Share)
         if ((payload[53] & 0x01) != 0) ex |= 1u << 5; // guide (Xbox)
 
+        uint hi = 0;
+        if ((payload[53] & 0x01) != 0) hi |= 1u << 14; // guide
+        if ((payload[53] & 0x02) != 0) hi |= 1u << 15; // misc (Share)
+        if ((payload[53] & 0x08) != 0) hi |= 1u << 16; // lp1 (L4)
+        if ((payload[53] & 0x10) != 0) hi |= 1u << 17; // rp1 (R4)
+        if ((payload[54] & 0x01) != 0) hi |= 1u << 18; // lp2 (L5)
+        if ((payload[54] & 0x02) != 0) hi |= 1u << 19; // rp2 (R5)
+
+        uint std = (payload[51] & 0x0F) switch
+        {
+            0 => (1u << 10),
+            1 => (1u << 10) | (1u << 13),
+            2 => (1u << 13),
+            3 => (1u << 11) | (1u << 13),
+            4 => (1u << 11),
+            5 => (1u << 11) | (1u << 12),
+            6 => (1u << 12),
+            7 => (1u << 10) | (1u << 12),
+            _ => 0u,
+        };
+        if ((payload[51] & 0x10) != 0) std |= 1u << 2; // x
+        if ((payload[51] & 0x20) != 0) std |= 1u << 0; // a
+        if ((payload[51] & 0x40) != 0) std |= 1u << 1; // b
+        if ((payload[51] & 0x80) != 0) std |= 1u << 3; // y
+        if ((payload[52] & 0x01) != 0) std |= 1u << 4; // lb
+        if ((payload[52] & 0x02) != 0) std |= 1u << 5; // rb
+        if ((payload[52] & 0x10) != 0) std |= 1u << 6; // back (View)
+        if ((payload[52] & 0x20) != 0) std |= 1u << 7; // start (Menu)
+        if ((payload[52] & 0x40) != 0) std |= 1u << 8; // ls
+        if ((payload[52] & 0x80) != 0) std |= 1u << 9; // rs
+
         byte ltRaw = payload[8] > 0 ? payload[8] : (payload[55] > 8 ? payload[55] : (byte)0);
         byte rtRaw = payload[9] > 0 ? payload[9] : (payload[56] > 8 ? payload[56] : (byte)0);
+        float lt = ltRaw / 255.0f;
+        float rt = rtRaw / 255.0f;
+        long now = Environment.TickCount64;
 
         lock (slot.Sync)
         {
@@ -885,10 +978,27 @@ public static unsafe class XboxGip
             slot.Ay = rawAy * A_SCALE;
             slot.Az = -rawAz * A_SCALE;
             slot.ExtraMask = ex;
-            slot.Lt = ltRaw / 255.0f;
-            slot.Rt = rtRaw / 255.0f;
+            slot.Lt = lt;
+            slot.Rt = rt;
             slot.Packets++;
             slot.HasTelemetry = 1;
+            slot.LastTelemetryTick = now;
+            if (now - slot.LastHighResPadTick >= 150)
+            {
+                slot.PadButtons = std | hi;
+                slot.PadLx = Axis8ToNorm(payload[1]);
+                slot.PadLy = -Axis8ToNorm(payload[2]);
+                slot.PadRx = Axis8ToNorm(payload[3]);
+                slot.PadRy = -Axis8ToNorm(payload[4]);
+                slot.PadLt = lt;
+                slot.PadRt = rt;
+                slot.HasPad = 1;
+                slot.PadPackets++;
+            }
+            else
+            {
+                slot.PadButtons = (slot.PadButtons & 0x3FFFu) | hi;
+            }
         }
     }
 
@@ -905,6 +1015,7 @@ public static unsafe class XboxGip
         IntPtr* events = stackalloc IntPtr[4];
         bool* pending = stackalloc bool[4];
         byte[] frameBuf = new byte[64];
+        bool timerOk = timeBeginPeriod(1) == 0;
 
         try
         {
@@ -928,10 +1039,12 @@ public static unsafe class XboxGip
             ulong target = 0;
             ushort matchedPid = wantPid;
             long startedAt = Environment.TickCount64;
+            long lastTelemetry = startedAt;
             long nextHeartbeat = 0;
+            long nextReprime = startedAt + 1500;
             ulong fallbackTarget = 0;
             ushort fallbackPid = 0;
-            byte hbSeq = 1;
+            bool beginPending = true;
             int hbFails = 0;
 
             if (directSlot != null)
@@ -971,7 +1084,9 @@ public static unsafe class XboxGip
                                 {
                                     target = hdr.Device;
                                     matchedPid = ap;
+                                    beginPending = true;
                                     nextHeartbeat = 0;
+                                    lastTelemetry = Environment.TickCount64;
                                     if (directSlot != null)
                                     {
                                         lock (directSlot.Sync)
@@ -988,6 +1103,7 @@ public static unsafe class XboxGip
                         else if (target != 0 && hdr.Device == target && hdr.Command == 0x10 &&
                                  hdr.Length == 60 && payload[0] == 0xE0)
                         {
+                            lastTelemetry = Environment.TickCount64;
                             if (directSlot != null)
                                 DecodeTelemetry(directSlot, payload);
                             if (onFrame != null)
@@ -997,6 +1113,23 @@ public static unsafe class XboxGip
                                 frameBuf[2] = (byte)(matchedPid & 0xFF);
                                 frameBuf[3] = (byte)((matchedPid >> 8) & 0xFF);
                                 Marshal.Copy((IntPtr)payload, frameBuf, 4, 60);
+                                onFrame(matchedPid, frameBuf);
+                            }
+                        }
+                        else if (target != 0 && hdr.Device == target && hdr.Command == 0x20 &&
+                                 hdr.Length >= 14 && (hdr.Flags & 0xC0) == 0)
+                        {
+                            uint copyLen = Math.Min(32u, hdr.Length);
+                            if (directSlot != null)
+                                DecodePad20(directSlot, payload, copyLen);
+                            if (onFrame != null)
+                            {
+                                Array.Clear(frameBuf, 0, frameBuf.Length);
+                                frameBuf[0] = 0x20;
+                                frameBuf[1] = (byte)copyLen;
+                                frameBuf[2] = (byte)(matchedPid & 0xFF);
+                                frameBuf[3] = (byte)((matchedPid >> 8) & 0xFF);
+                                Marshal.Copy((IntPtr)payload, frameBuf, 4, (int)copyLen);
                                 onFrame(matchedPid, frameBuf);
                             }
                         }
@@ -1023,23 +1156,39 @@ public static unsafe class XboxGip
                 {
                     target = fallbackTarget;
                     matchedPid = fallbackPid;
+                    beginPending = true;
                     nextHeartbeat = 0;
+                    lastTelemetry = now;
+                }
+                if (target != 0 && now - lastTelemetry >= 1500 && now >= nextReprime)
+                {
+                    GipControl(device, IOCTL_GIP_ENUMERATE, null, 0);
+                    beginPending = true;
+                    nextHeartbeat = 0;
+                    nextReprime = now + 1500;
                 }
                 if (target != 0 && now >= nextHeartbeat)
                 {
-                    byte seq = hbSeq++;
-                    if (hbSeq == 0) hbSeq = 1;
-                    if (SendHeartbeat(device, target, seq))
+                    bool ok = true;
+                    if (beginPending)
+                    {
+                        ok = SendGipCmd0F(device, target, beginSession: true);
+                        beginPending = false;
+                    }
+                    if (ok)
+                        ok = SendGipCmd0F(device, target, beginSession: false);
+
+                    if (ok)
                     {
                         hbFails = 0;
                     }
                     else
                     {
                         hbFails++;
-                        if (hbFails >= 5)
+                        if (hbFails >= 8)
                             break;
                     }
-                    nextHeartbeat = now + 300;
+                    nextHeartbeat = now + 250;
                 }
             }
         }
@@ -1055,6 +1204,7 @@ public static unsafe class XboxGip
             }
             NativeMemory.Free(ops);
             VirtualFree(mem, UIntPtr.Zero, MEM_RELEASE);
+            if (timerOk) timeEndPeriod(1);
         }
     }
 
@@ -1084,19 +1234,65 @@ public static unsafe class XboxGip
         }
     }
 
-    private static bool TryStartBrokerService(string exePath, string pipeShort, ushort vid, ushort pid)
+    private static string StageBrokerExecutable(string srcBrokerExe)
     {
-        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
-            return false;
-
-        CleanupStaleService();
-        IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_ALL_ACCESS);
-        if (scm == IntPtr.Zero) return false;
         try
         {
-            string cmd = $"\"{exePath}\" {pipeShort} {vid} {pid}";
+            string dir = Path.GetDirectoryName(StagedBrokerPath) ?? "";
+            if (string.IsNullOrEmpty(dir)) return srcBrokerExe;
+            Directory.CreateDirectory(dir);
+            static void CopyIfNeeded(string src, string dst)
+            {
+                if (!File.Exists(src)) return;
+                bool need = !File.Exists(dst);
+                if (!need)
+                {
+                    var si = new FileInfo(src);
+                    var di = new FileInfo(dst);
+                    need = si.Length != di.Length || si.LastWriteTimeUtc != di.LastWriteTimeUtc;
+                }
+                if (need)
+                    File.Copy(src, dst, overwrite: true);
+            }
+            string srcDir = Path.GetDirectoryName(srcBrokerExe) ?? "";
+            CopyIfNeeded(srcBrokerExe, StagedBrokerPath);
+            string srcDll = Path.Combine(srcDir, "HmBridge.dll");
+            string dstDll = Path.Combine(dir, "HmBridge.dll");
+            CopyIfNeeded(srcDll, dstDll);
+            return File.Exists(StagedBrokerPath) ? StagedBrokerPath : srcBrokerExe;
+        }
+        catch (Exception ex)
+        {
+            s_lastSvcErr = $"stage:{ex.Message}";
+            return srcBrokerExe;
+        }
+    }
+
+    private static bool TryStartBrokerService(string exePath, string pipeShort, ushort vid, ushort pid)
+    {
+        s_lastSvcErr = "";
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+        {
+            s_lastSvcErr = "broker missing";
+            return false;
+        }
+
+        CleanupStaleService();
+        // Give SCM/process a brief moment to release file locks before overwriting staged binaries
+        Thread.Sleep(50);
+        string launchPath = StageBrokerExecutable(exePath);
+
+        IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_ALL_ACCESS);
+        if (scm == IntPtr.Zero)
+        {
+            s_lastSvcErr = $"OpenSCManager err={Marshal.GetLastWin32Error()}";
+            return false;
+        }
+        try
+        {
+            string cmd = $"\"{launchPath}\" {pipeShort} {vid} {pid}";
             IntPtr svc = IntPtr.Zero;
-            for (int attempt = 0; attempt < 15; attempt++)
+            for (int attempt = 0; attempt < 20; attempt++)
             {
                 svc = CreateServiceW(
                     scm, ServiceName, "HID Fuser Xbox GIP Telemetry Broker",
@@ -1116,17 +1312,26 @@ public static unsafe class XboxGip
                 }
                 else
                 {
+                    s_lastSvcErr = $"CreateService err={err}";
                     return false;
                 }
             }
-            if (svc == IntPtr.Zero) return false;
+            if (svc == IntPtr.Zero)
+            {
+                s_lastSvcErr = $"CreateService timeout err={Marshal.GetLastWin32Error()}";
+                return false;
+            }
             try
             {
-                if (StartServiceW(svc, 0, IntPtr.Zero) == 0 &&
-                    Marshal.GetLastWin32Error() != ERROR_SERVICE_ALREADY_RUNNING)
+                if (StartServiceW(svc, 0, IntPtr.Zero) == 0)
                 {
-                    DeleteService(svc);
-                    return false;
+                    uint serr = (uint)Marshal.GetLastWin32Error();
+                    if (serr != ERROR_SERVICE_ALREADY_RUNNING)
+                    {
+                        s_lastSvcErr = $"StartService err={serr}";
+                        DeleteService(svc);
+                        return false;
+                    }
                 }
                 return true;
             }
@@ -1175,6 +1380,7 @@ public static unsafe class XboxGip
         ReportSvcStatus(SERVICE_START_PENDING);
         ReportSvcStatus(SERVICE_RUNNING);
 
+        bool timerOk = timeBeginPeriod(1) == 0;
         uint exitCode = 0;
         IntPtr pipe = INVALID_HANDLE_VALUE;
         IntPtr sd = IntPtr.Zero;
@@ -1249,6 +1455,9 @@ public static unsafe class XboxGip
             IntPtr writeEv = CreateEventW(IntPtr.Zero, 1, 0, IntPtr.Zero);
             try
             {
+                IntPtr* writeWait = stackalloc IntPtr[2];
+                writeWait[0] = writeEv;
+                writeWait[1] = s_svcStopEvent;
                 RunGipPump(
                     gip, s_svcVid, s_svcPid,
                     () => !pipeAlive || WaitForSingleObject(s_svcStopEvent, 0) == WAIT_OBJECT_0,
@@ -1261,9 +1470,16 @@ public static unsafe class XboxGip
                             uint written = 0;
                             if (WriteFile(pipe, fp, (uint)frame.Length, out written, &wop) != 0)
                                 return;
-                            if (Marshal.GetLastWin32Error() == ERROR_IO_PENDING &&
-                                FinishOverlapped(pipe, &wop, 2000, out written) && written == frame.Length)
+                            if (Marshal.GetLastWin32Error() != ERROR_IO_PENDING)
+                            {
+                                pipeAlive = false;
                                 return;
+                            }
+                            uint w = WaitForMultipleObjects(2, writeWait, 0, 250);
+                            if (w == WAIT_OBJECT_0 && GetOverlappedResult(pipe, &wop, out written, 0) != 0 && written == frame.Length)
+                                return;
+                            CancelIoEx(pipe, &wop);
+                            GetOverlappedResult(pipe, &wop, out written, 1);
                             pipeAlive = false;
                         }
                     },
@@ -1281,6 +1497,7 @@ public static unsafe class XboxGip
             if (pipe != INVALID_HANDLE_VALUE && pipe != IntPtr.Zero) CloseHandle(pipe);
             if (sd != IntPtr.Zero) LocalFree(sd);
             if (s_svcStopEvent != IntPtr.Zero) { CloseHandle(s_svcStopEvent); s_svcStopEvent = IntPtr.Zero; }
+            if (timerOk) timeEndPeriod(1);
             ReportSvcStatus(SERVICE_STOPPED, exitCode);
         }
     }
@@ -1308,84 +1525,175 @@ public static unsafe class XboxGip
         }
     }
 
-    // ── Client worker (pipe broker or direct fallback) ──
+    // ── Client worker (persistent auto-reconnecting pipe broker or direct fallback) ──
+
+    private static bool ReadPipeExact(IntPtr pipe, IntPtr readEv, byte* dst, uint total, GipSlot slot, long stallAtMs)
+    {
+        uint got = 0;
+        long lastProgress = Environment.TickCount64;
+        while (got < total && !slot.StopRequested)
+        {
+            ResetEvent(readEv);
+            NativeOverlapped op = new() { hEvent = readEv };
+            uint n = 0;
+            int ok = ReadFile(pipe, dst + got, total - got, out n, &op);
+            if (ok != 0)
+            {
+                if (n == 0) return false;
+                got += n;
+                lastProgress = Environment.TickCount64;
+                continue;
+            }
+            uint err = (uint)Marshal.GetLastWin32Error();
+            if (err != ERROR_IO_PENDING)
+                return false;
+
+            while (!slot.StopRequested)
+            {
+                uint w = WaitForSingleObject(readEv, 250);
+                if (w == WAIT_OBJECT_0)
+                {
+                    if (GetOverlappedResult(pipe, &op, out n, 0) == 0 || n == 0)
+                        return false;
+                    got += n;
+                    lastProgress = Environment.TickCount64;
+                    break;
+                }
+                if (w != WAIT_TIMEOUT)
+                {
+                    CancelIoEx(pipe, &op);
+                    GetOverlappedResult(pipe, &op, out _, 1);
+                    return false;
+                }
+                if (Environment.TickCount64 - lastProgress >= stallAtMs)
+                {
+                    CancelIoEx(pipe, &op);
+                    GetOverlappedResult(pipe, &op, out _, 1);
+                    return false;
+                }
+            }
+        }
+        return got == total && !slot.StopRequested;
+    }
+
+    private static bool HasXInput1000HzGameSir()
+    {
+        foreach (var d in EnumerateAllGameSirDevices())
+        {
+            if (d.Mode == "xinput_1000hz")
+                return true;
+        }
+        return false;
+    }
 
     private static void RunClientWorker(GipSlot slot, string exePath)
     {
-        string pipeShort = $"HIDFuserGip_{Environment.ProcessId}_{Environment.TickCount64 & 0xFFFF}";
-        string pipeFull = @"\\.\pipe\" + pipeShort;
-
+        int attempt = 0;
         try
         {
-            if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath) &&
-                TryStartBrokerService(exePath, pipeShort, slot.Vid, slot.Pid))
+            while (!slot.StopRequested)
             {
-                slot.OwnsService = true;
-                IntPtr pipe = INVALID_HANDLE_VALUE;
-                long deadline = Environment.TickCount64 + 8000;
-                while (!slot.StopRequested && Environment.TickCount64 < deadline)
+                attempt++;
+                string pipeShort = $"HIDFuserGip_{Environment.ProcessId}_{attempt}_{Environment.TickCount64 & 0xFFFF}";
+                string pipeFull = @"\\.\pipe\" + pipeShort;
+
+                bool startedBroker = false;
+                if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath))
                 {
-                    pipe = CreateFileW(pipeFull, GENERIC_READ, 0, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-                    if (pipe != INVALID_HANDLE_VALUE && pipe != IntPtr.Zero)
-                        break;
-                    Thread.Sleep(100);
+                    startedBroker = TryStartBrokerService(exePath, pipeShort, slot.Vid, slot.Pid);
                 }
 
-                if (pipe != INVALID_HANDLE_VALUE && pipe != IntPtr.Zero)
+                if (startedBroker)
                 {
-                    lock (slot.Sync)
-                        slot.Status = "XboxGIP_Admin (SYSTEM background) — waiting for telemetry...";
-                    try
+                    slot.OwnsService = true;
+                    IntPtr pipe = INVALID_HANDLE_VALUE;
+                    long deadline = Environment.TickCount64 + 8000;
+                    while (!slot.StopRequested && Environment.TickCount64 < deadline)
                     {
-                        byte* buf = stackalloc byte[64];
-                        while (!slot.StopRequested)
+                        pipe = CreateFileW(pipeFull, GENERIC_READ, 0, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero);
+                        if (pipe != INVALID_HANDLE_VALUE && pipe != IntPtr.Zero)
+                            break;
+                        Thread.Sleep(100);
+                    }
+
+                    if (pipe != INVALID_HANDLE_VALUE && pipe != IntPtr.Zero)
+                    {
+                        IntPtr readEv = CreateEventW(IntPtr.Zero, 1, 0, IntPtr.Zero);
+                        try
                         {
-                            uint got = 0;
-                            while (got < 64 && !slot.StopRequested)
+                            lock (slot.Sync)
+                                slot.Status = "XboxGIP_Admin (SYSTEM) — waiting for telemetry...";
+                            byte* buf = stackalloc byte[64];
+                            bool gotAnyInRun = false;
+                            while (!slot.StopRequested)
                             {
-                                uint n = 0;
-                                if (ReadFile(pipe, buf + got, 64 - got, out n, IntPtr.Zero) == 0 || n == 0)
-                                    goto pipeDone;
-                                got += n;
-                            }
-                            if (got == 64 && buf[0] == 0xE0 && buf[1] == 0x01 && buf[4] == 0xE0)
-                            {
-                                DecodeTelemetry(slot, buf + 4);
-                                lock (slot.Sync)
-                                    slot.Status = $"XboxGIP_Admin (SYSTEM background), {slot.Packets} pkts";
+                                long stallMs = gotAnyInRun ? 4000 : 6000;
+                                if (!ReadPipeExact(pipe, readEv, buf, 64, slot, stallMs))
+                                    break;
+                                if (buf[0] == 0xE0 && buf[1] == 0x01 && buf[4] == 0xE0)
+                                {
+                                    gotAnyInRun = true;
+                                    DecodeTelemetry(slot, buf + 4);
+                                    lock (slot.Sync)
+                                        slot.Status = $"XboxGIP_Admin (SYSTEM), {slot.Packets} gyro / {slot.PadPackets} pad pkts";
+                                }
+                                else if (buf[0] == 0x20 && buf[1] >= 14 && buf[1] <= 32)
+                                {
+                                    gotAnyInRun = true;
+                                    DecodePad20(slot, buf + 4, buf[1]);
+                                    lock (slot.Sync)
+                                        slot.Status = $"XboxGIP_Admin (SYSTEM), {slot.Packets} gyro / {slot.PadPackets} pad pkts";
+                                }
                             }
                         }
-                    pipeDone:;
+                        finally
+                        {
+                            if (readEv != IntPtr.Zero) CloseHandle(readEv);
+                            CloseHandle(pipe);
+                        }
                     }
-                    finally
+
+                    CleanupStaleService();
+                    slot.OwnsService = false;
+                    if (slot.StopRequested) break;
+
+                    lock (slot.Sync)
+                        slot.Status = "XboxGIP_Admin (SYSTEM) reconnecting...";
+                    Thread.Sleep(400);
+                    if (HasXInput1000HzGameSir())
                     {
-                        CloseHandle(pipe);
+                        SwitchFromXInput();
+                        Thread.Sleep(400);
                     }
+                    continue;
                 }
-                if (slot.HasTelemetry != 0 || slot.StopRequested)
-                    return;
 
-                // Broker didn't yield telemetry -> tear down and fall back to direct handle
-                CleanupStaleService();
-                slot.OwnsService = false;
-            }
-
-            if (slot.StopRequested) return;
-
-            IntPtr direct = OpenXboxGipDirect(out string label);
-            if (direct == INVALID_HANDLE_VALUE || direct == IntPtr.Zero)
-            {
+                // Broker could not start -> try direct handle
+                IntPtr direct = OpenXboxGipDirect(out string label);
+                if (direct == INVALID_HANDLE_VALUE || direct == IntPtr.Zero)
+                {
+                    lock (slot.Sync)
+                        slot.Status = $"XboxGIP retry ({s_lastSvcErr}); close GameSir Nexus";
+                    Thread.Sleep(750);
+                    continue;
+                }
+                try
+                {
+                    RunGipPump(direct, slot.Vid, slot.Pid, () => slot.StopRequested, null, slot, label);
+                }
+                finally
+                {
+                    CloseHandle(direct);
+                }
+                if (slot.StopRequested) break;
                 lock (slot.Sync)
-                    slot.Status = "XboxGIP unavailable (run as Admin; close GameSir Nexus)";
-                return;
-            }
-            try
-            {
-                RunGipPump(direct, slot.Vid, slot.Pid, () => slot.StopRequested, null, slot, label);
-            }
-            finally
-            {
-                CloseHandle(direct);
+                    slot.Status = $"{label} reconnecting...";
+                Thread.Sleep(400);
+                if (HasXInput1000HzGameSir())
+                {
+                    SwitchFromXInput();
+                    Thread.Sleep(400);
+                }
             }
         }
         catch (Exception ex)
@@ -1461,6 +1769,39 @@ public static unsafe class XboxGip
                 return 1;
             }
             if (packets != null) *packets = 0;
+        }
+        return slot.Connected ? 0 : -1;
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "hm_gip_read_pad")]
+    public static int ReadPad(
+        int handle,
+        uint* buttonsMask,
+        float* lx, float* ly, float* rx, float* ry,
+        float* lt, float* rt,
+        uint* padPackets)
+    {
+        GipSlot? slot;
+        lock (s_lock)
+        {
+            if (!s_slots.TryGetValue(handle, out slot))
+                return -1;
+        }
+        lock (slot.Sync)
+        {
+            if (slot.HasPad != 0)
+            {
+                if (buttonsMask != null) *buttonsMask = slot.PadButtons;
+                if (lx != null) *lx = slot.PadLx;
+                if (ly != null) *ly = slot.PadLy;
+                if (rx != null) *rx = slot.PadRx;
+                if (ry != null) *ry = slot.PadRy;
+                if (lt != null) *lt = slot.PadLt;
+                if (rt != null) *rt = slot.PadRt;
+                if (padPackets != null) *padPackets = (uint)slot.PadPackets;
+                return 1;
+            }
+            if (padPackets != null) *padPackets = 0;
         }
         return slot.Connected ? 0 : -1;
     }

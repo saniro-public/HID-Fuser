@@ -962,6 +962,41 @@ class GameSirGipSource:
         rt_raw = payload[9] if payload[9] > 0 else (payload[56] if payload[56] > 8 else 0)
         return gyro, accel, extras, (lt_raw / 255.0, rt_raw / 255.0)
 
+    @staticmethod
+    def parse_gip_pad20(payload):
+        """Pure-Python decoder mirroring native/XboxGip.cs DecodePad20 (14+ byte 0x20 payload).
+        Returns (buttons_dict, lx, ly, rx, ry, lt, rt) or None."""
+        if not payload or len(payload) < 14:
+            return None
+        b, lt10, rt10, lx, ly, rx, ry = struct.unpack_from("<HHHhhhh", payload, 0)
+        if lt10 > 1023 or rt10 > 1023:
+            return None
+        buttons = {
+            "a":     bool(b & 0x0010),
+            "b":     bool(b & 0x0020),
+            "x":     bool(b & 0x0040),
+            "y":     bool(b & 0x0080),
+            "lb":    bool(b & 0x1000),
+            "rb":    bool(b & 0x2000),
+            "back":  bool(b & 0x0008),
+            "start": bool(b & 0x0004),
+            "ls":    bool(b & 0x4000),
+            "rs":    bool(b & 0x8000),
+            "up":    bool(b & 0x0100),
+            "down":  bool(b & 0x0200),
+            "left":  bool(b & 0x0400),
+            "right": bool(b & 0x0800),
+        }
+        return (
+            buttons,
+            max(-1.0, min(1.0, lx / 32767.0)),
+            max(-1.0, min(1.0, ly / 32767.0)),
+            max(-1.0, min(1.0, rx / 32767.0)),
+            max(-1.0, min(1.0, ry / 32767.0)),
+            lt10 / 1023.0,
+            rt10 / 1023.0,
+        )
+
     def poll(self):
         from . import outputs
         if not self._connected or self.handle < 0:
@@ -980,6 +1015,35 @@ class GameSirGipSource:
                 self.extras = ex
             if trig is not None:
                 self.triggers = trig
+
+    def has_live_pad(self):
+        from . import outputs
+        if not self._connected or self.handle < 0:
+            return False
+        rc, _, _, _, _, _, _, _, _ = outputs.read_gip_pad(self.handle)
+        return rc == 1 or self.packets > 0
+
+    def read_pad(self, s: State, deadzone: float = 0.0):
+        from . import outputs
+        if not self._connected or self.handle < 0:
+            return False
+        rc, btns, lx, ly, rx, ry, lt, rt, _ = outputs.read_gip_pad(self.handle)
+        if rc < 0:
+            self._connected = False
+            return False
+        if rc != 1 or btns is None:
+            return False
+        for k, val in btns.items():
+            if k in s.buttons:
+                s.buttons[k] = bool(val)
+        if deadzone > 0.0:
+            if (lx * lx + ly * ly) ** 0.5 < deadzone:
+                lx = ly = 0.0
+            if (rx * rx + ry * ry) ** 0.5 < deadzone:
+                rx = ry = 0.0
+        s.lx, s.ly, s.rx, s.ry = lx, ly, rx, ry
+        s.lt, s.rt = lt, rt
+        return True
 
     def is_connected(self):
         return bool(self._connected and self.handle >= 0)

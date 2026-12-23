@@ -118,6 +118,17 @@ def main():
             {"instance_id": "HID\\VID_045E&PID_02FF&IG_00\\7&2", "hardware_ids": ["HID\\VID_045E&PID_02FF"], "ancestor_ids": ["USB\\VID_045E&PID_0B12\\0002"]},
             {"VID_3537&PID_105D"},
         )
+        assert drivers._match_devnode_vid_pids(
+            {"instance_id": "USB\\VID_045E&PID_02FF&IG_00\\6&1", "hardware_ids": ["USB\\VID_045E&PID_02FF"], "ancestor_ids": ["USB\\VID_3537&PID_105D\\0001"]},
+            {"VID_3537&PID_105D"},
+        )
+        import struct as _struct
+        p20 = _struct.pack("<HHHhhhh", 0x0010 | 0x0004 | 0x0100, 512, 1023, 16384, -16384, 32767, -32767)
+        b20, lx20, ly20, rx20, ry20, lt20, rt20 = sources.GameSirGipSource.parse_gip_pad20(p20)
+        assert b20["a"] and b20["start"] and b20["up"] and not b20["b"]
+        assert abs(lx20 - (16384 / 32767.0)) < 1e-5 and abs(ly20 - (-16384 / 32767.0)) < 1e-5
+        assert abs(rx20 - 1.0) < 1e-5 and abs(ry20 - (-1.0)) < 1e-5
+        assert abs(lt20 - (512 / 1023.0)) < 1e-5 and abs(rt20 - 1.0) < 1e-5
         t("xbox gip & ancestor cloak ok (%d gip devs)" % len(gips))
         import os
         import subprocess

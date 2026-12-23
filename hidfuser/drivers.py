@@ -229,7 +229,7 @@ def enumerate_hid_devnodes():
                 prop_buf, ctypes.sizeof(prop_buf), ctypes.byref(req)
             ) and req.value >= 2:
                 cls_name = bytes(prop_buf[:req.value]).decode("utf-16-le", errors="ignore").rstrip("\x00")
-            if cls_name.upper() != "HIDCLASS":
+            if cls_name.upper() not in ("HIDCLASS", "XNACOMPOSITE", "XBOXCOMPOSITE"):
                 continue
 
             if not setupapi.SetupDiGetDeviceInstanceIdW(
@@ -287,8 +287,48 @@ def _match_devnode_vid_pids(devnode, needles):
     return any(n in hay for n in needles)
 
 
+def gip_legacy_child_instances(vid_pid_pairs):
+    """Return synthesized legacy XInput/HID child nodes (&IG_) under the target GameSir GIP root(s).
+    Explicitly NEVER returns the parent USB\\VID_3537&PID_105D/105E GIP root itself so xboxgip.sys stays running."""
+    needles = set()
+    include_gamesir_vid = False
+    for vid, pid in vid_pid_pairs:
+        if vid == 0x3537 and not pid:
+            include_gamesir_vid = True
+        elif vid or pid:
+            needles.add("VID_%04X&PID_%04X" % (vid, pid))
+            if vid == 0x3537:
+                include_gamesir_vid = True
+    if not needles and not include_gamesir_vid:
+        return []
+
+    matched = []
+    seen = set()
+    for d in enumerate_hid_devnodes():
+        if d.get("is_virtual"):
+            continue
+        inst_id = d.get("instance_id") or ""
+        inst_up = inst_id.upper()
+        if "&IG_" not in inst_up:
+            continue
+        is_legacy_prefix = (
+            inst_up.startswith("HID\\VID_045E&PID_02FF&IG_")
+            or inst_up.startswith("USB\\VID_045E&PID_02FF&IG_")
+            or inst_up.startswith("HID\\VID_3537&")
+            or inst_up.startswith("USB\\VID_3537&")
+        )
+        if not is_legacy_prefix:
+            continue
+        anc_hay = " ".join(d.get("ancestor_ids") or ()).upper()
+        if any(n in anc_hay for n in needles) or (include_gamesir_vid and "VID_3537" in anc_hay):
+            if inst_up not in seen:
+                seen.add(inst_up)
+                matched.append(inst_id)
+    return matched
+
+
 def physical_instances_for_vid_pids(vid_pid_pairs):
-    """Find all physical (non-HIDMaestro/non-ViGEm) HID\\ / BTHHID\\ instance IDs matching {(vid, pid), ...}."""
+    """Find all physical (non-HIDMaestro/non-ViGEm) HID\\ / BTHHID\\ / USB\\...&IG_ instance IDs matching {(vid, pid), ...}."""
     needles = set()
     for vid, pid in vid_pid_pairs:
         if not vid and not pid:
@@ -299,16 +339,22 @@ def physical_instances_for_vid_pids(vid_pid_pairs):
     if not needles:
         return []
     matched = []
+    seen = set()
     for d in enumerate_hid_devnodes():
         if d["is_virtual"]:
             continue
         if d.get("setup_class", "").upper() in ("KEYBOARD", "MOUSE"):
             continue
-        inst_up = d["instance_id"].upper()
-        if not (inst_up.startswith("HID\\") or inst_up.startswith("BTHHID\\")):
+        inst_id = d["instance_id"]
+        inst_up = inst_id.upper()
+        is_hid = inst_up.startswith("HID\\") or inst_up.startswith("BTHHID\\")
+        is_usb_ig = inst_up.startswith("USB\\") and "&IG_" in inst_up
+        if not (is_hid or is_usb_ig):
             continue
         if _match_devnode_vid_pids(d, needles):
-            matched.append(d["instance_id"])
+            if inst_up not in seen:
+                seen.add(inst_up)
+                matched.append(inst_id)
     return matched
 
 
@@ -606,10 +652,26 @@ class Hider:
                     self._changed_inverse = True
 
                 nt_exe = _current_nt_image_path()
+                extra_wl = []
+                staged_broker = os.path.join(
+                    os.environ.get("PROGRAMDATA", r"C:\ProgramData"),
+                    "HIDFuser", "broker", "GipBroker.exe",
+                )
+                if len(staged_broker) >= 3 and staged_broker[1] == ":":
+                    try:
+                        vol_buf = ctypes.create_unicode_buffer(1024)
+                        if ctypes.windll.kernel32.QueryDosDeviceW(staged_broker[:2], vol_buf, 1024):
+                            extra_wl.append(vol_buf.value + staged_broker[2:])
+                    except Exception:
+                        pass
                 if nt_exe:
                     wl = hh.get_whitelist()
-                    if not any(x.upper() == nt_exe.upper() for x in wl):
-                        wl.append(nt_exe)
+                    changed_wl = False
+                    for path_nt in [nt_exe] + extra_wl:
+                        if path_nt and not any(x.upper() == path_nt.upper() for x in wl):
+                            wl.append(path_nt)
+                            changed_wl = True
+                    if changed_wl:
                         hh.set_whitelist(wl)
 
                 wl_check = {x.upper() for x in hh.get_whitelist()}
@@ -708,5 +770,59 @@ class Hider:
         try:
             if os.path.exists(STATE_FILE):
                 os.remove(STATE_FILE)
+        except Exception:
+            pass
+
+
+class SoftwareHider:
+    """Disables synthesized legacy XInput/HID child nodes (&IG_) via CM_Disable_DevNode
+    once live Xbox GIP packets are confirmed flowing. Always records nodes in DISABLED_FILE
+    first so crashes recover cleanly on next launch or via Reset HidHide."""
+
+    def __init__(self, instance_ids, log=print):
+        self.instance_ids = [s for s in (instance_ids or []) if "&IG_" in s.upper()]
+        self.log = log
+        self.disabled = []
+
+    def start(self):
+        if sys.platform != "win32" or not self.instance_ids:
+            return (0, len(self.instance_ids))
+        cm = _cfgmgr()
+        try:
+            with open(DISABLED_FILE, "w") as f:
+                json.dump(list(self.instance_ids), f)
+        except Exception:
+            pass
+        self.disabled = []
+        for inst in self.instance_ids:
+            dn = wintypes.DWORD(0)
+            if cm.CM_Locate_DevNodeW(ctypes.byref(dn), inst, 0) != 0:
+                continue
+            r = cm.CM_Disable_DevNode(dn.value, 0)
+            if r == 0:
+                self.disabled.append(inst)
+            else:
+                self.log("Software hide failed for %s (code %d; run as Administrator)" % (inst, r))
+        if not self.disabled:
+            try:
+                if os.path.exists(DISABLED_FILE):
+                    os.remove(DISABLED_FILE)
+            except Exception:
+                pass
+        return (len(self.disabled), len(self.instance_ids))
+
+    def stop(self):
+        if sys.platform != "win32":
+            return
+        ids = list(self.disabled or self.instance_ids)
+        if ids:
+            try:
+                _enable_nodes(ids)
+            except Exception:
+                pass
+        self.disabled = []
+        try:
+            if os.path.exists(DISABLED_FILE):
+                os.remove(DISABLED_FILE)
         except Exception:
             pass

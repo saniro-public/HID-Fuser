@@ -27,6 +27,8 @@ class Fuser:
         self._shared_gyro_extra = False
         self.out = None
         self.hider = None
+        self.sw_hider = None
+        self._gip_owns_pad = False
         self._cal_lock = threading.Lock()
         self._cal_active = False
         self._cal_end = 0.0
@@ -310,7 +312,7 @@ class Fuser:
         s.lx = s.ly = s.rx = s.ry = s.lt = s.rt = 0.0
 
     def _try_reconnect_inputs(self, s: State):
-        if self.pad is not None and not self.pad.is_connected():
+        if not self._gip_owns_pad and self.pad is not None and not self.pad.is_connected():
             was_same = self._same_device or (self.gyro is self.pad)
             try:
                 self.pad.close()
@@ -341,7 +343,7 @@ class Fuser:
             self.extra = None
             self.log("Extra-button device unplugged — waiting for reconnect...")
 
-        if self.pad is None:
+        if not self._gip_owns_pad and self.pad is None:
             try:
                 pad_info = self._find_pad_with_gamesir_fallback(self.cfg["pad"])
                 if pad_info is not None:
@@ -402,13 +404,41 @@ class Fuser:
         # 1. Open physical inputs first and keep them open
         self._resolve_inputs()
         self.hid_status = ""
+        self._gip_owns_pad = False
+        self.sw_hider = None
         timer_set = False
         try:
-            # 2. Cloak physical HID interfaces from Steam/games (without software-disabling USB pads)
+            # 2. Cloak physical HID/XInput interfaces from Steam/games
             if self.cfg.get("hide_physical", True):
                 vid_pids = self._collect_hide_targets()
                 self.hider = drivers.Hider(vid_pids, log=self.log)
-                self.hid_status = self.hider.start(replug=False) or ""
+                hh_status = self.hider.start(replug=False) or ""
+                sw_status = ""
+                if isinstance(self.gyro, sources.GameSirGipSource):
+                    deadline = time.perf_counter() + 3.0
+                    while not self.stop_evt.is_set() and time.perf_counter() < deadline:
+                        self.gyro.poll()
+                        if self.gyro.has_live_pad():
+                            break
+                        time.sleep(0.05)
+                    if self.gyro.has_live_pad():
+                        gip_pairs = [(sources.GAMESIR_VID, 0)]
+                        if self.pad_info and self.pad_info.get("vid") == sources.GAMESIR_VID:
+                            gip_pairs.append((sources.GAMESIR_VID, self.pad_info.get("pid", 0)))
+                        if self.gyro_info and self.gyro_info.get("vid") == sources.GAMESIR_VID:
+                            gip_pairs.append((sources.GAMESIR_VID, self.gyro_info.get("pid", 0)))
+                        child_ids = drivers.gip_legacy_child_instances(gip_pairs)
+                        if child_ids:
+                            self.sw_hider = drivers.SoftwareHider(child_ids, log=self.log)
+                            dis_n, tot_n = self.sw_hider.start()
+                            sw_status = "Software-hidden %d/%d legacy XInput/HID child node(s)" % (dis_n, tot_n)
+                            self.log(sw_status)
+                        if self.pad_info and self.pad_info.get("vid") in (sources.GAMESIR_VID, 0x045E):
+                            self._gip_owns_pad = True
+                if sw_status and hh_status:
+                    self.hid_status = sw_status + " | " + hh_status
+                else:
+                    self.hid_status = sw_status or hh_status
             else:
                 self.hid_status = "HidHide: OFF (disabled in UI)"
 
@@ -445,10 +475,14 @@ class Fuser:
                     last_conn = t0
                     self._try_reconnect_inputs(s)
 
-                if self.pad is not None:
-                    self.pad.read_pad(s, deadzone=dz)
-                else:
-                    self._zero_pad(s)
+                gip_read_ok = False
+                if self._gip_owns_pad and self.gyro is not None and hasattr(self.gyro, "read_pad"):
+                    gip_read_ok = bool(self.gyro.read_pad(s, deadzone=dz))
+                if not gip_read_ok:
+                    if self.pad is not None:
+                        self.pad.read_pad(s, deadzone=dz)
+                    else:
+                        self._zero_pad(s)
 
                 if self.extra is not None:
                     ex_btns = self.extra.read_extra_buttons()
@@ -536,6 +570,9 @@ class Fuser:
             if self.out is not None:
                 self.out.close()
             self._close_inputs()
+            if self.sw_hider is not None:
+                self.sw_hider.stop()
+                self.sw_hider = None
             if self.hider is not None:
                 self.hider.stop()
 

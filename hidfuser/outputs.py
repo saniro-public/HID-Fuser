@@ -185,6 +185,16 @@ def _load_bridge():
     ]
     lib.hm_gip_read.restype = ctypes.c_int
 
+    lib.hm_gip_read_pad.argtypes = [
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.hm_gip_read_pad.restype = ctypes.c_int
+
     lib.hm_gip_status.argtypes = [ctypes.c_int]
     lib.hm_gip_status.restype = ctypes.c_char_p
 
@@ -299,6 +309,37 @@ def read_gip(handle):
         }
         return rc, (gx.value, gy.value, gz.value), (ax.value, ay.value, az.value), extras, (lt.value, rt.value), int(pkts.value)
     return rc, None, None, None, None, int(pkts.value)
+
+
+_GIP_PAD_BITS = (
+    (0, "a"), (1, "b"), (2, "x"), (3, "y"),
+    (4, "lb"), (5, "rb"), (6, "back"), (7, "start"),
+    (8, "ls"), (9, "rs"), (10, "up"), (11, "down"),
+    (12, "left"), (13, "right"), (14, "guide"), (15, "misc"),
+    (16, "lp1"), (17, "rp1"), (18, "lp2"), (19, "rp2"),
+)
+
+
+def read_gip_pad(handle):
+    lib = _load_bridge()
+    mask = ctypes.c_uint32(0)
+    lx, ly = ctypes.c_float(0.0), ctypes.c_float(0.0)
+    rx, ry = ctypes.c_float(0.0), ctypes.c_float(0.0)
+    lt, rt = ctypes.c_float(0.0), ctypes.c_float(0.0)
+    pkts = ctypes.c_uint32(0)
+    rc = lib.hm_gip_read_pad(
+        int(handle),
+        ctypes.byref(mask),
+        ctypes.byref(lx), ctypes.byref(ly),
+        ctypes.byref(rx), ctypes.byref(ry),
+        ctypes.byref(lt), ctypes.byref(rt),
+        ctypes.byref(pkts),
+    )
+    if rc == 1:
+        m = mask.value
+        btns = {name: bool(m & (1 << bit)) for bit, name in _GIP_PAD_BITS}
+        return rc, btns, lx.value, ly.value, rx.value, ry.value, lt.value, rt.value, int(pkts.value)
+    return rc, None, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, int(pkts.value)
 
 
 def gip_status(handle):
