@@ -123,6 +123,14 @@ class Fuser:
                 {"vid": sources.GAMESIR_VID, "pid": 0, "match": ""},
                 require_gyro=False,
             )
+            if pad_info is None:
+                for d in sources.list_devices(include_virtual=False):
+                    if not d.get("is_gamepad"):
+                        continue
+                    nm = (d.get("name") or "").lower()
+                    if d.get("vid") == 0x045E or "xbox" in nm or "gamesir" in nm or "g7" in nm:
+                        pad_info = d
+                        break
         return pad_info
 
     def _resolve_inputs(self):
@@ -134,7 +142,7 @@ class Fuser:
         if gkind == "gamesir_gip" and (gmode == "xinput_1000hz" or gpid in sources.GAMESIR_XINPUT_1000HZ_PIDS):
             self.log("Switching GameSir G7 Pro from 1000Hz XInput to Xbox GIP mode...")
             outputs.switch_gip_from_xinput()
-            deadline = time.perf_counter() + 2.0
+            deadline = time.perf_counter() + 5.0
             while time.perf_counter() < deadline:
                 sources.pump()
                 cand = sources.find_device(

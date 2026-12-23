@@ -331,6 +331,10 @@ def find_device(spec, require_gyro=False):
         for d in devs:
             if d["vid"] == vid and d["pid"] == pid:
                 return d
+    if vid and not pid:
+        for d in devs:
+            if d["vid"] == vid:
+                return d
     if match:
         for d in devs:
             if match in d["name"].lower():
