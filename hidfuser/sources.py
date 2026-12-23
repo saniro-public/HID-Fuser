@@ -567,6 +567,7 @@ GAMESIR_GIP_PIDS = {
     0x10BA, 0x10BB,          # G7 Pro Amazon edition
     0x092E, 0x092F, 0x0930, 0x0931,  # G7 Pro BlackPink / BlackRed
 }
+GAMESIR_XINPUT_1000HZ_PIDS = {0x100A, 0x105F}
 ASUS_ALLY_VID = 0x0B05
 ASUS_ALLY_PIDS = {0x1ABE, 0x1B4C}  # ROG Ally, Ally X, ROG Xbox Ally, Xbox Ally X
 FLYDIGI_VIDS = {0x37D7, 0x04B4}
@@ -629,7 +630,7 @@ def enumerate_companion_hids():
             "usage": us,
         }
 
-        if vid == GAMESIR_VID and (up >= 0xFF00 or up == 0x01):
+        if vid == GAMESIR_VID and pid not in GAMESIR_GIP_PIDS and (up >= 0xFF00 or up == 0x01):
             prio = 3 if (up == 0xFFF0 and us == 0x0040) else (2 if up >= 0xFF00 else 1)
             prev = gamesir_best.get((vid, pid))
             if prev is None or prio > prev[0]:
@@ -919,7 +920,7 @@ class GameSirGipSource:
         self.mode = (cfg.get("mode") or "gip").lower()
         self.name = cfg.get("name") or ("GameSir G7 Pro GIP (%04X:%04X)" % (self.vid, self.pid))
         open_pid = self.pid
-        if self.mode == "xinput_1000hz" or self.pid == 0x100A:
+        if self.mode == "xinput_1000hz" or self.pid in GAMESIR_XINPUT_1000HZ_PIDS:
             outputs.switch_gip_from_xinput()
             open_pid = 0
         broker_exe = drivers.resource_path("drivers", "GipBroker.exe")

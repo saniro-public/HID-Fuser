@@ -450,6 +450,7 @@ public static unsafe class XboxGip
         0x10A7 => "GameSir G7 Pro Wuchang (wired)",
         0x10A8 => "GameSir G7 Pro Wuchang (2.4G dongle)",
         0x100A => "GameSir G7 Pro (1000Hz XInput mode)",
+        0x105F => "GameSir G7 Pro ZZZ Edition (1000Hz XInput mode)",
         0x1022 => "GameSir G7 Pro (HID/Android mode)",
         _ => $"GameSir Controller ({GAMESIR_VID:X4}:{pid:X4})",
     };
@@ -538,7 +539,7 @@ public static unsafe class XboxGip
         }
         foreach (var d in usb)
         {
-            if (d.Pid == 0x100A && !gipPids.Contains(d.Pid))
+            if ((d.Pid == 0x100A || d.Pid == 0x105F) && !gipPids.Contains(d.Pid))
             {
                 if (seen.Add((d.Vid, d.Pid, "xinput_1000hz")))
                     result.Add(d with { Mode = "xinput_1000hz" });

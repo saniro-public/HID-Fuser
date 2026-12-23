@@ -116,9 +116,36 @@ class Fuser:
             return ex, {"name": ex.name, "vid": ex.vid, "pid": ex.pid}, False
         return None, None, False
 
+    def _find_pad_with_gamesir_fallback(self, pad_cfg):
+        pad_info = sources.find_device(pad_cfg, require_gyro=False)
+        if pad_info is None and int(str(pad_cfg.get("vid") or 0), 0) == sources.GAMESIR_VID:
+            pad_info = sources.find_device(
+                {"vid": sources.GAMESIR_VID, "pid": 0, "match": ""},
+                require_gyro=False,
+            )
+        return pad_info
+
     def _resolve_inputs(self):
         c = self.cfg
-        pad_info = sources.find_device(c["pad"], require_gyro=False)
+        gcfg = c.get("gyro") or {}
+        gkind = (gcfg.get("kind") or "auto").lower()
+        gmode = (gcfg.get("mode") or "").lower()
+        gpid = int(str(gcfg.get("pid") or 0), 0)
+        if gkind == "gamesir_gip" and (gmode == "xinput_1000hz" or gpid in sources.GAMESIR_XINPUT_1000HZ_PIDS):
+            self.log("Switching GameSir G7 Pro from 1000Hz XInput to Xbox GIP mode...")
+            outputs.switch_gip_from_xinput()
+            deadline = time.perf_counter() + 2.0
+            while time.perf_counter() < deadline:
+                sources.pump()
+                cand = sources.find_device(
+                    {"vid": sources.GAMESIR_VID, "pid": 0, "match": ""},
+                    require_gyro=False,
+                )
+                if cand is not None and cand.get("pid") not in sources.GAMESIR_XINPUT_1000HZ_PIDS:
+                    break
+                time.sleep(0.05)
+
+        pad_info = self._find_pad_with_gamesir_fallback(c["pad"])
         if pad_info is None:
             raise RuntimeError(
                 "Pad device '%s' not found. Click 'Refresh devices' and pick a connected controller."
@@ -306,7 +333,7 @@ class Fuser:
 
         if self.pad is None:
             try:
-                pad_info = sources.find_device(self.cfg["pad"], require_gyro=False)
+                pad_info = self._find_pad_with_gamesir_fallback(self.cfg["pad"])
                 if pad_info is not None:
                     self.pad = sources.open_pad(pad_info)
                     self.pad_info = {"name": self.pad.name, "vid": self.pad.vid, "pid": self.pad.pid}
