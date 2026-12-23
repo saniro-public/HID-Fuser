@@ -80,6 +80,19 @@ def main():
         )
         assert rb == {"rp1": True}
         t("companion parsers ok")
+        from . import checkrate
+        tfu = Fuser({"gyro": {"bias": [0.1, -0.2, 0.3], "swap_xy": True, "invert": [True, False, False], "scale": 2.0}})
+        fx, fy, fz = tfu._fix_gyro((1.1, 1.8, 0.3))
+        assert abs(fx - (-4.0)) < 1e-6 and abs(fy - 2.0) < 1e-6 and abs(fz - 0.0) < 1e-6
+        cs = checkrate.compute_stats([0.05, 1.0, 2.0, 3.0, 200.0])
+        assert cs["count"] == 3 and cs["invalid"] == 2
+        assert abs(cs["interval"]["mean"] - 2.0) < 1e-6
+        assert abs(cs["interval"]["p50"] - 2.0) < 1e-6
+        assert abs(cs["interval"]["min"] - 1.0) < 1e-6
+        assert abs(cs["interval"]["max"] - 3.0) < 1e-6
+        assert abs(cs["interval"]["sd"] - 1.0) < 1e-6
+        assert abs(cs["rate"]["mean"] - 500.0) < 1e-6
+        t("gyro bias & checkrate ok")
         with open("selftest.txt", "w") as sf:
             sf.write("OK sdl3_devices=%d hm_profiles=%d win_sensors=%d" % (len(devs), len(catalog), len(ws)))
         return

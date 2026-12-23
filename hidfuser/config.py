@@ -22,6 +22,7 @@ DEFAULT = {
         "invert": [False, False, False],
         "swap_xy": False,
         "scale": 1.0,
+        "bias": [0.0, 0.0, 0.0],
     },
     # Optional 3rd source for extra buttons (XInput companion HIDs, ROG Ally M1/M2,
     # 3rd SDL controller, or raw HID with learned button bits).

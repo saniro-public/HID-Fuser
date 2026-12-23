@@ -1,5 +1,6 @@
 """Core fusion loop: merges buttons/sticks/triggers/paddles from Pad source + IMU from Gyro source
 into a single virtual HID output (DualSense Edge, Switch Pro, or cloned native Pad/Gyro HID)."""
+from collections import deque
 import threading
 import time
 from . import drivers, outputs, sources
@@ -24,6 +25,12 @@ class Fuser:
         self._shared_gyro_extra = False
         self.out = None
         self.hider = None
+        self._cal_lock = threading.Lock()
+        self._cal_active = False
+        self._cal_end = 0.0
+        self._cal_samples = []
+        self._cal_cb = None
+        self._send_ts_ns = deque(maxlen=4096)
 
     def _open_gyro_source(self, pad_info=None):
         gcfg = self.cfg.get("gyro") or {}
@@ -159,7 +166,11 @@ class Fuser:
 
     def _fix_gyro(self, gyro):
         g = self.cfg["gyro"]
-        x, y, z = gyro
+        bias = g.get("bias") or (0.0, 0.0, 0.0)
+        bx = float(bias[0]) if len(bias) > 0 else 0.0
+        by = float(bias[1]) if len(bias) > 1 else 0.0
+        bz = float(bias[2]) if len(bias) > 2 else 0.0
+        x, y, z = gyro[0] - bx, gyro[1] - by, gyro[2] - bz
         if g.get("swap_xy"):
             x, y = y, x
         inv = g.get("invert", [False, False, False])
@@ -169,6 +180,62 @@ class Fuser:
             y * sc * (-1.0 if inv[1] else 1.0),
             z * sc * (-1.0 if inv[2] else 1.0),
         )
+
+    def start_gyro_calibration(self, duration_s=2.0, on_done=None):
+        """Sample raw gyro readings inside the active run loop and compute mean resting bias."""
+        with self._cal_lock:
+            self._cal_active = True
+            self._cal_end = time.perf_counter() + float(duration_s)
+            self._cal_samples = []
+            self._cal_cb = on_done
+
+    def _maybe_finish_gyro_cal(self, force_cancel=False):
+        cal_done = None
+        with self._cal_lock:
+            if self._cal_active and (force_cancel or time.perf_counter() >= self._cal_end):
+                samples = self._cal_samples
+                cb = self._cal_cb
+                self._cal_active = False
+                self._cal_samples = []
+                self._cal_cb = None
+                cal_done = (samples, cb)
+        if cal_done is None:
+            return
+        samples, cb = cal_done
+        if force_cancel:
+            bias = list((self.cfg.get("gyro") or {}).get("bias") or [0.0, 0.0, 0.0])
+            err = "Stopped before calibration finished."
+            n = len(samples)
+        else:
+            n = len(samples)
+            if n > 0:
+                bias = [
+                    sum(p[0] for p in samples) / n,
+                    sum(p[1] for p in samples) / n,
+                    sum(p[2] for p in samples) / n,
+                ]
+                self.cfg.setdefault("gyro", {})["bias"] = bias
+                err = None
+            else:
+                bias = [0.0, 0.0, 0.0]
+                err = "No gyro samples received during calibration."
+        if cb is not None:
+            try:
+                cb(bias, n, err)
+            except Exception:
+                pass
+
+    def get_output_info(self):
+        """Return (vid, pid, display_name) for the active virtual output device."""
+        out = self.out
+        if out is None:
+            return (0, 0, "")
+        info = getattr(out, "info", None) or {}
+        return (int(info.get("vid", 0) or 0), int(info.get("pid", 0) or 0), getattr(out, "display_name", ""))
+
+    def get_send_timestamps_ns(self):
+        """Return a snapshot list of monotonic perf_counter_ns timestamps for each output send()."""
+        return list(self._send_ts_ns)
 
     def _apply_extra_map(self, s: State):
         emap = self.cfg.get("extra_map") or {}
@@ -340,11 +407,17 @@ class Fuser:
                 if self.gyro is not None:
                     gy, ac = self.gyro.read_motion()
                     if gy is not None:
+                        with self._cal_lock:
+                            if self._cal_active:
+                                self._cal_samples.append((float(gy[0]), float(gy[1]), float(gy[2])))
                         s.gyro = self._fix_gyro(gy)
                     if ac is not None:
                         s.accel = ac
 
+                self._maybe_finish_gyro_cal()
+
                 self.out.send(s)
+                self._send_ts_ns.append(time.perf_counter_ns())
 
                 now = time.perf_counter()
                 if now - last_diag > 2.0:
@@ -374,8 +447,43 @@ class Fuser:
                 if rem > 0.0005:
                     time.sleep(rem)
         finally:
+            self._maybe_finish_gyro_cal(force_cancel=True)
             if self.out is not None:
                 self.out.close()
             self._close_inputs()
             if self.hider is not None:
                 self.hider.stop()
+
+
+def calibrate_gyro_standalone(cfg, duration_s=2.0):
+    """Open the configured gyro source temporarily, sample while stationary, and return (bias, n_samples)."""
+    sources.init()
+    tmp = Fuser(cfg)
+    g = None
+    try:
+        g, _, _ = tmp._open_gyro_source(None)
+        if g is None:
+            raise RuntimeError("Selected gyro source could not be found or opened.")
+        samples = []
+        end_t = time.perf_counter() + float(duration_s)
+        while time.perf_counter() < end_t:
+            sources.pump()
+            gy, _ = g.read_motion()
+            if gy is not None:
+                samples.append((float(gy[0]), float(gy[1]), float(gy[2])))
+            time.sleep(0.004)
+        n = len(samples)
+        if n == 0:
+            return [0.0, 0.0, 0.0], 0
+        bias = [
+            sum(p[0] for p in samples) / n,
+            sum(p[1] for p in samples) / n,
+            sum(p[2] for p in samples) / n,
+        ]
+        return bias, n
+    finally:
+        if g is not None:
+            try:
+                g.close()
+            except Exception:
+                pass

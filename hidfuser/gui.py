@@ -11,8 +11,8 @@ import math
 import threading
 import tkinter as tk
 from tkinter import ttk
-from . import config, drivers, outputs, sources
-from .fuser import Fuser
+from . import checkrate, config, drivers, outputs, sources
+from .fuser import Fuser, calibrate_gyro_standalone
 
 EXTRA_ROUTE_CHOICES = [
     "native", "touchpad", "misc", "rp1", "lp1", "rp2", "lp2",
@@ -173,6 +173,10 @@ def run_gui(cfg, cfg_path):
         "out_label_to_key": OrderedDict(),
         "out_key_to_label": {},
         "custom_profiles": {},  # 'profile:<id>' -> display label
+        "cr_mon": None,
+        "cr_after": None,
+        "cr_visible": False,
+        "calibrating": False,
     }
 
     pad_v = tk.StringVar()
@@ -210,6 +214,9 @@ def run_gui(cfg, cfg_path):
     live_btns_v = tk.StringVar(value="Buttons: (idle)")
     live_axes_v = tk.StringVar(value="Sticks: LX +0.00 LY +0.00 | RX +0.00 RY +0.00 | LT 0.00 RT 0.00")
     live_gyro_v = tk.StringVar(value="Gyro (deg/s): Pitch +0.0 | Yaw +0.0 | Roll +0.0")
+    cr_hdr_v = tk.StringVar(value="Output: (stopped) | 0 samples | 0.0s")
+    cr_rate_v = tk.StringVar(value="Rate (Hz):     Avg   --.- | Median   --.- | Min   --.- | Max   --.- | Live   --.-")
+    cr_iv_v = tk.StringVar(value="Interval (ms): Avg --.--- | SD -.--- | Min --.--- | P50 --.--- | P95 --.--- | P99 --.--- | Max --.---")
 
     main = ttk.Frame(root, padding=12)
     main.grid(row=0, column=0, sticky="nsew")
@@ -466,6 +473,21 @@ def run_gui(cfg, cfg_path):
     ttk.Label(mon_box, textvariable=live_axes_v, font=("Consolas", 9)).grid(row=2, column=0, sticky="w")
     ttk.Label(mon_box, textvariable=live_gyro_v, font=("Consolas", 9)).grid(row=3, column=0, sticky="w")
 
+    cr_box = ttk.LabelFrame(main, text="4. Output Polling Rate (Checkrate)", padding=8)
+    cr_box.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+    cr_box.columnconfigure(0, weight=1)
+    cr_top = ttk.Frame(cr_box)
+    cr_top.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+    cr_top.columnconfigure(0, weight=1)
+    ttk.Label(cr_top, textvariable=cr_hdr_v, font=("Segoe UI", 9)).grid(row=0, column=0, sticky="w")
+    ttk.Button(
+        cr_top, text="Reset Stats",
+        command=lambda: st["cr_mon"].reset() if st["cr_mon"] is not None else None,
+    ).grid(row=0, column=1, sticky="e", padx=(8, 0))
+    ttk.Label(cr_box, textvariable=cr_rate_v, font=("Consolas", 9, "bold")).grid(row=1, column=0, sticky="w")
+    ttk.Label(cr_box, textvariable=cr_iv_v, font=("Consolas", 9)).grid(row=2, column=0, sticky="w")
+    cr_box.grid_remove()
+
     def update_raw_visibility(*_):
         g = st["gyros"].get(gyro_v.get())
         if g and "raw" in g:
@@ -611,39 +633,12 @@ def run_gui(cfg, cfg_path):
         gyro_txt = "Gyro (deg/s): Pitch %+6.1f | Yaw %+6.1f | Roll %+6.1f" % (gx, gy, gz)
         root.after(0, lambda: (live_btns_v.set(btns_txt), live_axes_v.set(axes_txt), live_gyro_v.set(gyro_txt)))
 
-    def start():
-        stop()
-        p_entry = st["pads"].get(pad_v.get())
-        if not p_entry:
-            status_v.set("No Pad controller selected. Plug in a controller and click Refresh.")
-            return
+    def _sync_gyro_cfg():
         g_entry = st["gyros"].get(gyro_v.get())
-        e_entry = st["extras"].get(extra_v.get())
-
-        cfg["pad"] = {
-            "match": p_entry["name"],
-            "vid": p_entry["vid"],
-            "pid": p_entry["pid"],
-            "path": p_entry["path"],
-        }
-        cfg["gyro"]["invert"] = [bool(inv_x_v.get()), bool(inv_y_v.get()), bool(inv_z_v.get())]
-        cfg["gyro"]["swap_xy"] = bool(swap_xy_v.get())
-        try:
-            cfg["gyro"]["scale"] = float(scale_v.get())
-            cfg["rate_hz"] = max(60, min(1000, int(rate_v.get())))
-            cfg["deadzone"] = max(0.0, min(0.5, float(dz_v.get())))
-        except ValueError as e:
-            status_v.set("Invalid numeric setting: %s" % e)
-            return
-
         if g_entry and "raw" in g_entry:
             raw_spec = dict(g_entry["raw"])
-            try:
-                raw_spec["offset"] = int(off_v.get())
-                raw_spec["units_to_rads"] = float(units_v.get())
-            except ValueError as e:
-                status_v.set("Invalid raw HID offset/scale: %s" % e)
-                return
+            raw_spec["offset"] = int(off_v.get())
+            raw_spec["units_to_rads"] = float(units_v.get())
             cfg["gyro"]["kind"] = "raw_hid"
             cfg["gyro"]["raw_hid"] = raw_spec
             cfg["gyro"]["match"] = g_entry["name"]
@@ -664,6 +659,36 @@ def run_gui(cfg, cfg_path):
                 cfg["gyro"]["usage"] = g_entry.get("usage", 0)
                 cfg["gyro"]["sensor_index"] = int(g_entry.get("sensor_index", 0))
                 cfg["gyro"]["ally_matrix"] = bool(g_entry.get("ally_matrix", False))
+
+    def start():
+        stop()
+        p_entry = st["pads"].get(pad_v.get())
+        if not p_entry:
+            status_v.set("No Pad controller selected. Plug in a controller and click Refresh.")
+            return
+        e_entry = st["extras"].get(extra_v.get())
+
+        cfg["pad"] = {
+            "match": p_entry["name"],
+            "vid": p_entry["vid"],
+            "pid": p_entry["pid"],
+            "path": p_entry["path"],
+        }
+        cfg["gyro"]["invert"] = [bool(inv_x_v.get()), bool(inv_y_v.get()), bool(inv_z_v.get())]
+        cfg["gyro"]["swap_xy"] = bool(swap_xy_v.get())
+        try:
+            cfg["gyro"]["scale"] = float(scale_v.get())
+            cfg["rate_hz"] = max(60, min(1000, int(rate_v.get())))
+            cfg["deadzone"] = max(0.0, min(0.5, float(dz_v.get())))
+        except ValueError as e:
+            status_v.set("Invalid numeric setting: %s" % e)
+            return
+
+        try:
+            _sync_gyro_cfg()
+        except ValueError as e:
+            status_v.set("Invalid raw HID offset/scale: %s" % e)
+            return
 
         prev_extra = cfg.get("extra") or {}
         if e_entry and e_entry.get("kind", "none") != "none":
@@ -719,7 +744,139 @@ def run_gui(cfg, cfg_path):
         st["thread"] = t
         t.start()
 
+    def stop_checkrate(hide=False):
+        aid = st["cr_after"]
+        st["cr_after"] = None
+        if aid is not None:
+            try:
+                root.after_cancel(aid)
+            except Exception:
+                pass
+        mon = st["cr_mon"]
+        st["cr_mon"] = None
+        if mon is not None:
+            try:
+                mon.stop()
+            except Exception:
+                pass
+        if hide:
+            st["cr_visible"] = False
+            cr_box.grid_remove()
+            cr_hdr_v.set("Output: (stopped) | 0 samples | 0.0s")
+            cr_rate_v.set("Rate (Hz):     Avg   --.- | Median   --.- | Min   --.- | Max   --.- | Live   --.-")
+            cr_iv_v.set("Interval (ms): Avg --.--- | SD -.--- | Min --.--- | P50 --.--- | P95 --.--- | P99 --.--- | Max --.---")
+
+    def poll_checkrate():
+        mon = st["cr_mon"]
+        if mon is None or not st["cr_visible"]:
+            st["cr_after"] = None
+            return
+        snap = mon.snapshot()
+        cnt = snap["count"]
+        inv_cnt = snap["invalid"]
+        hdr = "Output: %s | %s | %d samples%s | %.1fs" % (
+            snap["device"],
+            snap["source"],
+            cnt,
+            (" (%d dropped)" % inv_cnt) if inv_cnt else "",
+            snap["elapsed_s"],
+        )
+        cr_hdr_v.set(hdr)
+        if cnt > 0:
+            r = snap["rate"]
+            iv = snap["interval"]
+            cr_rate_v.set(
+                "Rate (Hz):     Avg %6.1f | Median %6.1f | Min %6.1f | Max %6.1f | Live %6.1f"
+                % (r["mean"], r["p50"], r["min"], r["max"], r["live"])
+            )
+            cr_iv_v.set(
+                "Interval (ms): Avg %6.3f | SD %5.3f | Min %6.3f | P50 %6.3f | P95 %6.3f | P99 %6.3f | Max %6.3f"
+                % (iv["mean"], iv["sd"], iv["min"], iv["p50"], iv["p95"], iv["p99"], iv["max"])
+            )
+        else:
+            cr_rate_v.set("Rate (Hz):     Avg   --.- | Median   --.- | Min   --.- | Max   --.- | Live   --.-")
+            cr_iv_v.set("Interval (ms): Avg --.--- | SD -.--- | Min --.--- | P50 --.--- | P95 --.--- | P99 --.--- | Max --.---")
+        st["cr_after"] = root.after(200, poll_checkrate)
+
+    def toggle_checkrate():
+        if st["cr_visible"]:
+            stop_checkrate(hide=True)
+            return
+        fu = st["fuser"]
+        if fu is None:
+            status_v.set("Start Fusing first to measure the output device's polling rate.")
+            return
+        vid, pid, dname = fu.get_output_info()
+        if not dname:
+            status_v.set("Virtual output is still initializing — try Checkrate again in a moment.")
+            return
+        stop_checkrate(hide=False)
+        st["cr_visible"] = True
+        cr_box.grid()
+        st["cr_mon"] = checkrate.OutputRateMonitor(
+            vid, pid, dname, fallback_ts_fn=fu.get_send_timestamps_ns
+        )
+        poll_checkrate()
+
+    def calibrate_gyro():
+        if st["calibrating"]:
+            return
+        fu = st["fuser"]
+
+        def finish_ui(bias, n_samples, err):
+            st["calibrating"] = False
+            try:
+                cal_btn.config(state="normal")
+            except Exception:
+                return
+            if err or n_samples == 0:
+                status_v.set("Gyro calibration failed: %s" % (err or "no samples received."))
+                return
+            cfg.setdefault("gyro", {})["bias"] = [float(bias[0]), float(bias[1]), float(bias[2])]
+            config.save(cfg, cfg_path)
+            r2d = 180.0 / math.pi
+            status_v.set(
+                "Gyro calibrated (%d samples) — bias: X %+.2f, Y %+.2f, Z %+.2f deg/s"
+                % (n_samples, bias[0] * r2d, bias[1] * r2d, bias[2] * r2d)
+            )
+
+        if fu is not None:
+            st["calibrating"] = True
+            cal_btn.config(state="disabled")
+            status_v.set("Hold controller still — calibrating gyro (2.0s)...")
+            fu.start_gyro_calibration(
+                2.0,
+                on_done=lambda bias, n, err: root.after(0, lambda: finish_ui(bias, n, err)),
+            )
+            return
+
+        g_entry = st["gyros"].get(gyro_v.get())
+        if not g_entry:
+            status_v.set("No gyro source selected. Plug in a gyro device and click Refresh.")
+            return
+        try:
+            _sync_gyro_cfg()
+        except ValueError as e:
+            status_v.set("Invalid raw HID offset/scale: %s" % e)
+            return
+
+        st["calibrating"] = True
+        cal_btn.config(state="disabled")
+        status_v.set("Hold controller still — calibrating gyro (2.0s)...")
+        cfg_snap = dict(cfg, gyro=dict(cfg.get("gyro", {})))
+
+        def worker():
+            try:
+                bias, n = calibrate_gyro_standalone(cfg_snap, 2.0)
+                root.after(0, lambda: finish_ui(bias, n, None))
+            except Exception as e:
+                err_msg = str(e)
+                root.after(0, lambda: finish_ui([0.0, 0.0, 0.0], 0, err_msg))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def stop():
+        stop_checkrate(hide=True)
         fu = st["fuser"]
         t = st["thread"]
         st["fuser"] = None
@@ -741,6 +898,9 @@ def run_gui(cfg, cfg_path):
     ttk.Button(bar, text="Refresh Devices", command=refresh).pack(side="left", padx=6)
     ttk.Button(bar, text="Start Fusing", command=start).pack(side="left", padx=6)
     ttk.Button(bar, text="Stop", command=stop).pack(side="left", padx=6)
+    cal_btn = ttk.Button(bar, text="Calibrate Gyro", command=calibrate_gyro)
+    cal_btn.pack(side="left", padx=6)
+    ttk.Button(bar, text="Checkrate", command=toggle_checkrate).pack(side="left", padx=6)
     ttk.Button(bar, text="Reset HidHide", command=reset_hh).pack(side="left", padx=6)
 
     refresh()
