@@ -121,7 +121,7 @@ def probe_devices():
             glbl = "%s (%s)" % (glbl, mode)
         gyros[glbl] = dict(entry)
 
-        elbl = "GameSir G7 Pro GIP Extra Buttons: %s (%04X:%04X)  [L4/R4/L5/R5/Share]" % (gname, vid, pid)
+        elbl = "GameSir G7 Pro GIP Extra Buttons: %s (%04X:%04X)  [L4/R4/L5/R5/Share; 500Hz GIP mode]" % (gname, vid, pid)
         if elbl in extras:
             elbl = "%s (%s)" % (elbl, mode)
         extras[elbl] = dict(entry)
@@ -206,6 +206,7 @@ def run_gui(cfg, cfg_path):
         "cr_after": None,
         "cr_visible": False,
         "calibrating": False,
+        "prev_gyro_kind": None,
     }
 
     pad_v = tk.StringVar()
@@ -227,7 +228,7 @@ def run_gui(cfg, cfg_path):
     inv_z_v = tk.BooleanVar(value=bool(inv[2]))
     swap_xy_v = tk.BooleanVar(value=bool(gcfg.get("swap_xy", False)))
     scale_v = tk.StringVar(value=str(gcfg.get("scale", 1.0)))
-    rate_v = tk.StringVar(value=str(cfg.get("rate_hz", 500)))
+    rate_v = tk.StringVar(value=str(cfg.get("rate_hz", 1000)))
     dz_v = tk.StringVar(value=str(cfg.get("deadzone", 0.0)))
     rumble_v = tk.BooleanVar(value=bool(cfg.get("rumble_passthrough", True)))
     hide_v = tk.BooleanVar(value=bool(cfg.get("hide_physical", True)))
@@ -572,6 +573,20 @@ def run_gui(cfg, cfg_path):
         out_v.set(chosen_label)
 
     def on_input_selection_changed(*_):
+        sel_g = st["gyros"].get(gyro_v.get())
+        new_gkind = (sel_g.get("kind") or "").lower() if sel_g else None
+        prev_gkind = st.get("prev_gyro_kind")
+        st["prev_gyro_kind"] = new_gkind
+        if prev_gkind == "gamesir_gip" and new_gkind != "gamesir_gip":
+            sel_ex = st["extras"].get(extra_v.get())
+            if sel_ex and (sel_ex.get("kind") or "").lower() == "gamesir_gip":
+                none_lbl = next((k for k, d in st["extras"].items() if d.get("kind") == "none"), "")
+                if none_lbl:
+                    extra_v.set(none_lbl)
+                    status_v.set(
+                        "Switched Extra buttons to (None) to keep 1000Hz XInput stick polling "
+                        "(re-select GameSir GIP Extra Buttons if you want L4/R4/L5/R5 in 500Hz GIP mode)."
+                    )
         update_raw_visibility()
         update_extra_ui()
         rebuild_output_dropdown()
@@ -622,7 +637,11 @@ def run_gui(cfg, cfg_path):
                 pick = next((k for k in st["gyros"] if k != pad_v.get()), next(iter(st["gyros"].keys()), ""))
             gyro_v.set(pick)
 
-        # Match previously configured extra-button source (default None, auto-select GIP for GameSir pad)
+        sel_gyro_entry = st["gyros"].get(gyro_v.get())
+        gyro_is_gip = bool(sel_gyro_entry and (sel_gyro_entry.get("kind") or "").lower() == "gamesir_gip")
+        st["prev_gyro_kind"] = (sel_gyro_entry.get("kind") or "").lower() if sel_gyro_entry else None
+
+        # Match previously configured extra-button source (default None; auto-select GIP only with GIP gyro)
         if extra_v.get() not in st["extras"]:
             ec = cfg.get("extra") or {}
             want_ekind = (ec.get("kind") or "none").lower()
@@ -638,7 +657,7 @@ def run_gui(cfg, cfg_path):
                      )),
                     None,
                 )
-            if pick is None and pad_is_gamesir:
+            if pick is None and pad_is_gamesir and gyro_is_gip:
                 pick = next((k for k, d in st["extras"].items() if d.get("kind") == "gamesir_gip"), None)
             extra_v.set(pick or next(iter(st["extras"].keys()), ""))
 

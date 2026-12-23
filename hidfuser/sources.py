@@ -97,6 +97,8 @@ def _load_sdl3():
     lib.SDL_PumpEvents.restype = None
     lib.SDL_UpdateGamepads.argtypes = []
     lib.SDL_UpdateGamepads.restype = None
+    lib.SDL_FlushEvents.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    lib.SDL_FlushEvents.restype = None
 
     lib.SDL_GetGamepads.argtypes = [ctypes.POINTER(ctypes.c_int)]
     lib.SDL_GetGamepads.restype = ctypes.c_void_p
@@ -200,6 +202,8 @@ def init(force_reinit=False):
     lib.SDL_SetHint(b"SDL_JOYSTICK_HIDAPI", b"1")
     lib.SDL_SetHint(b"SDL_JOYSTICK_WGI", b"0")
     lib.SDL_SetHint(b"SDL_JOYSTICK_RAWINPUT", b"0")
+    lib.SDL_SetHint(b"SDL_JOYSTICK_GAMEINPUT", b"0")
+    lib.SDL_SetHint(b"SDL_JOYSTICK_GAMEINPUT_RAW", b"0")
     if not lib.SDL_Init(SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK | SDL_INIT_SENSOR | SDL_INIT_EVENTS):
         err = lib.SDL_GetError()
         raise RuntimeError("SDL3 init failed: %s" % (err.decode(errors="replace") if err else "unknown"))
@@ -212,6 +216,18 @@ def pump():
     lib = _load_sdl3()
     lib.SDL_PumpEvents()
     lib.SDL_UpdateGamepads()
+
+
+def pump_fast():
+    """Single gamepad/joystick update pass safe for the background worker thread."""
+    lib = _load_sdl3()
+    lib.SDL_UpdateGamepads()
+
+
+def flush_events():
+    """Discard queued SDL events so the queue never grows unbounded while still allowing SDL_GamepadEventWatcher updates."""
+    lib = _load_sdl3()
+    lib.SDL_FlushEvents(0, 0xFFFFFFFF)
 
 
 def _is_virtual_sdl_device(lib, jid, path_str):
@@ -492,7 +508,202 @@ class SdlJoystickPad:
             self.js = None
 
 
+_xinput_api = None
+_XINPUT_NON_KEYS = (
+    "misc", "rp1", "lp1", "rp2", "lp2", "touchpad", "c", "z", "lm", "rm", "circle"
+)
+_XINPUT_BTN_BITS = (
+    (0x0001, "up"),
+    (0x0002, "down"),
+    (0x0004, "left"),
+    (0x0008, "right"),
+    (0x0010, "start"),
+    (0x0020, "back"),
+    (0x0040, "ls"),
+    (0x0080, "rs"),
+    (0x0100, "lb"),
+    (0x0200, "rb"),
+    (0x0400, "guide"),
+    (0x1000, "a"),
+    (0x2000, "b"),
+    (0x4000, "x"),
+    (0x8000, "y"),
+)
+
+
+class _XINPUT_GAMEPAD(ctypes.Structure):
+    _fields_ = [
+        ("wButtons", ctypes.c_uint16),
+        ("bLeftTrigger", ctypes.c_uint8),
+        ("bRightTrigger", ctypes.c_uint8),
+        ("sThumbLX", ctypes.c_int16),
+        ("sThumbLY", ctypes.c_int16),
+        ("sThumbRX", ctypes.c_int16),
+        ("sThumbRY", ctypes.c_int16),
+    ]
+
+
+class _XINPUT_STATE(ctypes.Structure):
+    _fields_ = [
+        ("dwPacketNumber", ctypes.c_uint32),
+        ("Gamepad", _XINPUT_GAMEPAD),
+    ]
+
+
+class _XINPUT_VIBRATION(ctypes.Structure):
+    _fields_ = [
+        ("wLeftMotorSpeed", ctypes.c_uint16),
+        ("wRightMotorSpeed", ctypes.c_uint16),
+    ]
+
+
+def _load_xinput():
+    """Return (lib, get_state_fn, set_state_fn) for xinput1_4/1_3/9_1_0, or raise RuntimeError."""
+    global _xinput_api
+    if _xinput_api is not None:
+        return _xinput_api
+    if sys.platform != "win32":
+        raise RuntimeError("XInput is Windows-only")
+    last_err = None
+    for dll_name in ("xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"):
+        try:
+            lib = ctypes.WinDLL(dll_name)
+        except OSError as e:
+            last_err = e
+            continue
+        get_state = None
+        try:
+            # Ordinal 100 is XInputGetStateEx (identical layout + Guide bit 0x0400).
+            fn_ex = lib[100]
+            fn_ex.argtypes = [ctypes.c_uint32, ctypes.POINTER(_XINPUT_STATE)]
+            fn_ex.restype = ctypes.c_uint32
+            get_state = fn_ex
+        except (AttributeError, OSError, ValueError):
+            get_state = None
+        if get_state is None:
+            try:
+                fn = lib.XInputGetState
+                fn.argtypes = [ctypes.c_uint32, ctypes.POINTER(_XINPUT_STATE)]
+                fn.restype = ctypes.c_uint32
+                get_state = fn
+            except (AttributeError, OSError) as e:
+                last_err = e
+                continue
+        set_state = None
+        try:
+            ss = lib.XInputSetState
+            ss.argtypes = [ctypes.c_uint32, ctypes.POINTER(_XINPUT_VIBRATION)]
+            ss.restype = ctypes.c_uint32
+            set_state = ss
+        except (AttributeError, OSError):
+            pass
+        _xinput_api = (lib, get_state, set_state)
+        return _xinput_api
+    raise RuntimeError("Could not load XInput DLL (%s)" % last_err)
+
+
+def _parse_xinput_slot(path):
+    """Parse 'XInput#<0..3>' (case-insensitive) into an integer slot index, else None."""
+    if not path:
+        return None
+    low = str(path).strip().lower()
+    if not low.startswith("xinput#"):
+        return None
+    rest = low[7:]
+    if len(rest) == 1 and rest in "0123":
+        return int(rest)
+    return None
+
+
+class XInputPad:
+    """Direct 1000+ Hz Windows XInput reader bypassing SDL3's GameInput and per-tick battery ioctl."""
+
+    def __init__(self, slot, dev_info):
+        self.slot = int(slot)
+        _, self._get_state, self._set_state = _load_xinput()
+        self._state = _XINPUT_STATE()
+        self._vib = _XINPUT_VIBRATION()
+        rc = self._get_state(self.slot, ctypes.byref(self._state))
+        if rc != 0:
+            raise RuntimeError("XInput slot %d not connected (rc=%d)" % (self.slot, rc))
+        self.name = dev_info.get("name") or ("XInput Controller #%d" % (self.slot + 1))
+        self.vid = int(dev_info.get("vid", 0) or 0)
+        self.pid = int(dev_info.get("pid", 0) or 0)
+        self.path = dev_info.get("path") or ("XInput#%d" % self.slot)
+        self.has_gyro = False
+        self.has_accel = False
+        self._connected = True
+
+    @staticmethod
+    def decode_state(wbuttons, lt, rt, lx, ly, rx, ry, s: State, deadzone: float = 0.0):
+        wb = int(wbuttons)
+        btns = s.buttons
+        for mask, key in _XINPUT_BTN_BITS:
+            btns[key] = bool(wb & mask)
+        for key in _XINPUT_NON_KEYS:
+            btns[key] = False
+        # XInput sThumbLY / sThumbRY are already positive-up (matches State.ly / State.ry).
+        flx = max(-1.0, min(1.0, lx / 32767.0))
+        fly = max(-1.0, min(1.0, ly / 32767.0))
+        frx = max(-1.0, min(1.0, rx / 32767.0))
+        fry = max(-1.0, min(1.0, ry / 32767.0))
+        if deadzone > 0.0:
+            if (flx * flx + fly * fly) ** 0.5 < deadzone:
+                flx = fly = 0.0
+            if (frx * frx + fry * fry) ** 0.5 < deadzone:
+                frx = fry = 0.0
+        s.lx, s.ly = flx, fly
+        s.rx, s.ry = frx, fry
+        s.lt = max(0.0, min(1.0, lt / 255.0))
+        s.rt = max(0.0, min(1.0, rt / 255.0))
+
+    def read_pad(self, s: State, deadzone: float = 0.0):
+        rc = self._get_state(self.slot, ctypes.byref(self._state))
+        if rc != 0:
+            self._connected = False
+            return
+        self._connected = True
+        gp = self._state.Gamepad
+        self.decode_state(
+            gp.wButtons, gp.bLeftTrigger, gp.bRightTrigger,
+            gp.sThumbLX, gp.sThumbLY, gp.sThumbRX, gp.sThumbRY,
+            s, deadzone=deadzone,
+        )
+
+    def read_motion(self):
+        return None, None
+
+    def send_rumble(self, low16, high16, lt16=0, rt16=0):
+        if self._set_state is None:
+            return
+        try:
+            self._vib.wLeftMotorSpeed = int(low16) & 0xFFFF
+            self._vib.wRightMotorSpeed = int(high16) & 0xFFFF
+            self._set_state(self.slot, ctypes.byref(self._vib))
+        except Exception:
+            pass
+
+    def is_connected(self):
+        return bool(self._connected)
+
+    def close(self):
+        self._connected = False
+
+
 def open_pad(dev_info):
+    if (
+        sys.platform == "win32"
+        and dev_info.get("is_gamepad")
+        and not dev_info.get("has_gyro")
+        and not dev_info.get("has_paddles")
+        and not dev_info.get("has_extra")
+    ):
+        slot = _parse_xinput_slot(dev_info.get("path"))
+        if slot is not None:
+            try:
+                return XInputPad(slot, dev_info)
+            except Exception:
+                pass
     return SdlPad(dev_info) if dev_info.get("is_gamepad") else SdlJoystickPad(dev_info)
 
 

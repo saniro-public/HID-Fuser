@@ -129,7 +129,29 @@ def main():
         assert abs(lx20 - (16384 / 32767.0)) < 1e-5 and abs(ly20 - (-16384 / 32767.0)) < 1e-5
         assert abs(rx20 - 1.0) < 1e-5 and abs(ry20 - (-1.0)) < 1e-5
         assert abs(lt20 - (512 / 1023.0)) < 1e-5 and abs(rt20 - 1.0) < 1e-5
-        t("xbox gip & ancestor cloak ok (%d gip devs)" % len(gips))
+        # Direct XInputPad & fast SDL pump/flush checks
+        assert sources._parse_xinput_slot("XInput#0") == 0
+        assert sources._parse_xinput_slot("xinput#3") == 3
+        assert sources._parse_xinput_slot("XInput#4") is None
+        assert sources._parse_xinput_slot("\\\\?\\hid#vid_3537&pid_105f") is None
+        from .state import State as _State
+        xs = _State()
+        xs.buttons["rp1"] = True
+        xs.buttons["c"] = True
+        sources.XInputPad.decode_state(
+            0x0001 | 0x0010 | 0x0020 | 0x0040 | 0x0080 | 0x0100 | 0x0200 | 0x0400 | 0x1000 | 0x2000 | 0x4000 | 0x8000,
+            128, 255, 32767, 32767, -32767, -32767, xs, deadzone=0.0,
+        )
+        for bk in ("up", "start", "back", "ls", "rs", "lb", "rb", "guide", "a", "b", "x", "y"):
+            assert xs.buttons[bk], "Missing XInput button: " + bk
+        for dk in ("down", "left", "right", "rp1", "c", "misc", "touchpad"):
+            assert not xs.buttons[dk], "Expected cleared button: " + dk
+        assert abs(xs.lx - 1.0) < 1e-5 and abs(xs.ly - 1.0) < 1e-5
+        assert abs(xs.rx - (-1.0)) < 1e-5 and abs(xs.ry - (-1.0)) < 1e-5
+        assert abs(xs.lt - (128 / 255.0)) < 1e-5 and abs(xs.rt - 1.0) < 1e-5
+        sources.pump_fast()
+        sources.flush_events()
+        t("xbox gip, xinput & ancestor cloak ok (%d gip devs)" % len(gips))
         import os
         import subprocess
         broker_exe = drivers.resource_path("drivers", "GipBroker.exe")

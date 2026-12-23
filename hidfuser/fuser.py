@@ -10,6 +10,68 @@ from .state import State
 
 EXTRA_KEYS = ("rp1", "lp1", "rp2", "lp2", "c", "z")
 
+_PROCESS_POWER_THROTTLING = 4
+_EXECUTION_SPEED = 0x1
+_IGNORE_TIMER_RESOLUTION = 0x4
+_ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
+_THREAD_PRIORITY_HIGHEST = 2
+_THREAD_PRIORITY_NORMAL = 0
+
+
+class _PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+    _fields_ = [
+        ("Version", ctypes.c_uint32),
+        ("ControlMask", ctypes.c_uint32),
+        ("StateMask", ctypes.c_uint32),
+    ]
+
+
+def _set_high_perf_priority():
+    """Disable Windows 11 EcoQoS/background timer throttling and raise fusion thread priority."""
+    if sys.platform != "win32":
+        return False
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.GetCurrentThread.restype = ctypes.c_void_p
+        proc = k32.GetCurrentProcess()
+        thr = k32.GetCurrentThread()
+        try:
+            k32.SetProcessInformation.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32
+            ]
+            k32.SetProcessInformation.restype = ctypes.c_int
+            st = _PROCESS_POWER_THROTTLING_STATE(
+                Version=1,
+                ControlMask=_EXECUTION_SPEED | _IGNORE_TIMER_RESOLUTION,
+                StateMask=0,
+            )
+            k32.SetProcessInformation(proc, _PROCESS_POWER_THROTTLING, ctypes.byref(st), ctypes.sizeof(st))
+        except Exception:
+            pass
+        try:
+            k32.SetPriorityClass(proc, _ABOVE_NORMAL_PRIORITY_CLASS)
+        except Exception:
+            pass
+        try:
+            k32.SetThreadPriority(thr, _THREAD_PRIORITY_HIGHEST)
+            return True
+        except Exception:
+            return False
+    except Exception:
+        return False
+
+
+def _restore_thread_priority():
+    if sys.platform != "win32":
+        return
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentThread.restype = ctypes.c_void_p
+        k32.SetThreadPriority(k32.GetCurrentThread(), _THREAD_PRIORITY_NORMAL)
+    except Exception:
+        pass
+
 
 class Fuser:
     def __init__(self, cfg, log=print, on_state=None):
@@ -29,12 +91,20 @@ class Fuser:
         self.hider = None
         self.sw_hider = None
         self._gip_owns_pad = False
+        self._gip_pad_src = None
         self._cal_lock = threading.Lock()
         self._cal_active = False
         self._cal_end = 0.0
         self._cal_samples = []
         self._cal_cb = None
         self._send_ts_ns = deque(maxlen=4096)
+
+    def _needs_sdl_pump(self):
+        return bool(
+            (not self._gip_owns_pad and isinstance(self.pad, (sources.SdlPad, sources.SdlJoystickPad)))
+            or isinstance(self.gyro, (sources.SdlPad, sources.SdlJoystickPad))
+            or isinstance(self.extra, sources.SdlExtraButtonsSource)
+        )
 
     def _open_gyro_source(self, pad_info=None):
         gcfg = self.cfg.get("gyro") or {}
@@ -140,10 +210,16 @@ class Fuser:
     def _resolve_inputs(self):
         c = self.cfg
         gcfg = c.get("gyro") or {}
-        gkind = (gcfg.get("kind") or "auto").lower()
-        gmode = (gcfg.get("mode") or "").lower()
-        gpid = int(str(gcfg.get("pid") or 0), 0)
-        if gkind == "gamesir_gip" and (gmode == "xinput_1000hz" or gpid in sources.GAMESIR_XINPUT_1000HZ_PIDS):
+        ecfg = c.get("extra") or {}
+        need_gip_switch = False
+        for scfg in (gcfg, ecfg):
+            skind = (scfg.get("kind") or "").lower()
+            smode = (scfg.get("mode") or "").lower()
+            spid = int(str(scfg.get("pid") or 0), 0)
+            if skind == "gamesir_gip" and (smode == "xinput_1000hz" or spid in sources.GAMESIR_XINPUT_1000HZ_PIDS):
+                need_gip_switch = True
+                break
+        if need_gip_switch:
             self.log("Switching GameSir G7 Pro from 1000Hz XInput to Xbox GIP mode...")
             outputs.switch_gip_from_xinput()
             deadline = time.perf_counter() + 5.0
@@ -380,6 +456,11 @@ class Fuser:
             except Exception:
                 pass
 
+        self._gip_pad_src = (
+            self.gyro if isinstance(self.gyro, sources.GameSirGipSource)
+            else (self.extra if isinstance(self.extra, sources.GameSirGipSource) else None)
+        )
+
     def _collect_hide_targets(self):
         """Return physical (vid, pid) pairs to cloak via HidHide.
         Never includes (0, 0) Windows Sensors or ASUS 0x0B05 MCU extra-button interfaces."""
@@ -405,8 +486,13 @@ class Fuser:
         self._resolve_inputs()
         self.hid_status = ""
         self._gip_owns_pad = False
+        self._gip_pad_src = (
+            self.gyro if isinstance(self.gyro, sources.GameSirGipSource)
+            else (self.extra if isinstance(self.extra, sources.GameSirGipSource) else None)
+        )
         self.sw_hider = None
         timer_set = False
+        prio_set = False
         try:
             # 2. Cloak physical HID/XInput interfaces from Steam/games
             if self.cfg.get("hide_physical", True):
@@ -414,19 +500,19 @@ class Fuser:
                 self.hider = drivers.Hider(vid_pids, log=self.log)
                 hh_status = self.hider.start(replug=False) or ""
                 sw_status = ""
-                if isinstance(self.gyro, sources.GameSirGipSource):
+                gip_src = self._gip_pad_src
+                if gip_src is not None:
                     deadline = time.perf_counter() + 3.0
                     while not self.stop_evt.is_set() and time.perf_counter() < deadline:
-                        self.gyro.poll()
-                        if self.gyro.has_live_pad():
+                        gip_src.poll()
+                        if gip_src.has_live_pad():
                             break
                         time.sleep(0.05)
-                    if self.gyro.has_live_pad():
+                    if gip_src.has_live_pad():
                         gip_pairs = [(sources.GAMESIR_VID, 0)]
-                        if self.pad_info and self.pad_info.get("vid") == sources.GAMESIR_VID:
-                            gip_pairs.append((sources.GAMESIR_VID, self.pad_info.get("pid", 0)))
-                        if self.gyro_info and self.gyro_info.get("vid") == sources.GAMESIR_VID:
-                            gip_pairs.append((sources.GAMESIR_VID, self.gyro_info.get("pid", 0)))
+                        for info in (self.pad_info, self.gyro_info, self.extra_info):
+                            if info and info.get("vid") == sources.GAMESIR_VID:
+                                gip_pairs.append((sources.GAMESIR_VID, info.get("pid", 0)))
                         child_ids = drivers.gip_legacy_child_instances(gip_pairs)
                         if child_ids:
                             self.sw_hider = drivers.SoftwareHider(child_ids, log=self.log)
@@ -463,24 +549,28 @@ class Fuser:
                     timer_set = True
                 except Exception:
                     pass
+                prio_set = _set_high_perf_priority()
             last_diag = time.perf_counter()
             last_conn = time.perf_counter()
             next_t = time.perf_counter()
 
             while not self.stop_evt.is_set():
                 t0 = time.perf_counter()
-                if not self._gip_owns_pad:
-                    sources.pump()
+                needs_sdl = self._needs_sdl_pump()
+                if needs_sdl:
+                    sources.pump_fast()
 
                 if t0 - last_conn >= 0.25:
                     last_conn = t0
-                    if self._gip_owns_pad:
-                        sources.pump()
+                    if not needs_sdl:
+                        sources.pump_fast()
+                    sources.flush_events()
                     self._try_reconnect_inputs(s)
 
                 gip_read_ok = False
-                if self._gip_owns_pad and self.gyro is not None and hasattr(self.gyro, "read_pad"):
-                    gip_read_ok = bool(self.gyro.read_pad(s, deadzone=dz))
+                gip_src = self._gip_pad_src
+                if self._gip_owns_pad and gip_src is not None and hasattr(gip_src, "read_pad"):
+                    gip_read_ok = bool(gip_src.read_pad(s, deadzone=dz))
                 if not gip_read_ok:
                     if self.pad is not None:
                         self.pad.read_pad(s, deadzone=dz)
@@ -565,6 +655,8 @@ class Fuser:
                     while time.perf_counter() < next_t:
                         pass
         finally:
+            if prio_set:
+                _restore_thread_priority()
             if timer_set:
                 try:
                     ctypes.windll.winmm.timeEndPeriod(1)
