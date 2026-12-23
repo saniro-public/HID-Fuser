@@ -1,6 +1,8 @@
 """Core fusion loop: merges buttons/sticks/triggers/paddles from Pad source + IMU from Gyro source
 into a single virtual HID output (DualSense Edge, Switch Pro, or cloned native Pad/Gyro HID)."""
 from collections import deque
+import ctypes
+import sys
 import threading
 import time
 from . import drivers, outputs, sources
@@ -400,6 +402,7 @@ class Fuser:
         # 1. Open physical inputs first and keep them open
         self._resolve_inputs()
         self.hid_status = ""
+        timer_set = False
         try:
             # 2. Cloak physical HID interfaces from Steam/games (without software-disabling USB pads)
             if self.cfg.get("hide_physical", True):
@@ -424,8 +427,15 @@ class Fuser:
             rumble_on = bool(self.cfg.get("rumble_passthrough", True))
             s = State()
             preview_tick = 0
+            if sys.platform == "win32":
+                try:
+                    ctypes.windll.winmm.timeBeginPeriod(1)
+                    timer_set = True
+                except Exception:
+                    pass
             last_diag = time.perf_counter()
             last_conn = time.perf_counter()
+            next_t = time.perf_counter()
 
             while not self.stop_evt.is_set():
                 t0 = time.perf_counter()
@@ -507,11 +517,21 @@ class Fuser:
                         except Exception:
                             pass
 
-                elapsed = time.perf_counter() - t0
-                rem = period - elapsed
-                if rem > 0.0005:
-                    time.sleep(rem)
+                next_t += period
+                rem = next_t - time.perf_counter()
+                if rem < -period:
+                    next_t = time.perf_counter()
+                else:
+                    if rem > 0.002:
+                        time.sleep(rem - 0.0015)
+                    while time.perf_counter() < next_t:
+                        pass
         finally:
+            if timer_set:
+                try:
+                    ctypes.windll.winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
             self._maybe_finish_gyro_cal(force_cancel=True)
             if self.out is not None:
                 self.out.close()

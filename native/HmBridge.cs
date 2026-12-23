@@ -354,6 +354,10 @@ public static unsafe class Exports
 
     private static int RegisterSlot(HMProfile profile, int mode, byte flydigiDeviceId = 130)
     {
+        if (s_slots.Count == 0)
+        {
+            try { HMContext.RemoveAllVirtualControllers(preserveInstall: true); } catch { }
+        }
         var ctrl = s_ctx!.CreateController(profile);
         var slot = new CtrlSlot
         {
@@ -1016,6 +1020,7 @@ public static unsafe class Exports
                 try { kv.Value.Controller.Dispose(); } catch { }
             }
             s_slots.Clear();
+            try { HMContext.RemoveAllVirtualControllers(preserveInstall: true); } catch { }
             try { XboxGip.Shutdown(); } catch { }
             try { s_ctx?.Dispose(); } catch { }
             s_ctx = null;
