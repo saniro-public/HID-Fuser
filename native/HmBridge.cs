@@ -31,11 +31,8 @@ public static unsafe class Exports
     {
         public required HMController Controller;
         public required HMProfile Profile;
-        public required IReadOnlyList<HMSimpleStick> CachedSticks;
-        public required IReadOnlyList<HMSimpleTrigger> CachedTriggers;
         public required int Mode;
         public byte FlydigiDeviceId;
-        public readonly Dictionary<HMAxis, float> Axes = new(8);
         public readonly byte[] RawBuf32 = new byte[32];
         public readonly byte[] RawBuf63 = new byte[63];
         public readonly object Sync = new();
@@ -135,6 +132,7 @@ public static unsafe class Exports
             try
             {
                 try { HMOemNameOverride.RecoverOrphans(); } catch { }
+                try { XboxGip.CleanupStaleService(); } catch { }
                 if (s_ctx == null)
                 {
                     s_ctx = new HMContext();
@@ -361,8 +359,6 @@ public static unsafe class Exports
         {
             Controller = ctrl,
             Profile = profile,
-            CachedSticks = profile.Sticks,
-            CachedTriggers = profile.Triggers,
             Mode = mode,
             FlydigiDeviceId = flydigiDeviceId,
         };
@@ -754,43 +750,6 @@ public static unsafe class Exports
         }
     }
 
-    private static void FillStandardAxes(
-        CtrlSlot slot,
-        float nlx, float nly, float nrx, float nry, float nlt, float nrt)
-    {
-        var axes = slot.Axes;
-        axes.Clear();
-        var sticks = slot.CachedSticks;
-        var triggers = slot.CachedTriggers;
-        if (sticks.Count > 0)
-        {
-            axes[sticks[0].XAxis] = nlx;
-            if (sticks[0].YAxis != HMAxis.None) axes[sticks[0].YAxis] = nly;
-        }
-        if (sticks.Count > 1)
-        {
-            axes[sticks[1].XAxis] = nrx;
-            if (sticks[1].YAxis != HMAxis.None) axes[sticks[1].YAxis] = nry;
-        }
-        if (triggers.Count > 0 && triggers[0].Axis != HMAxis.None)
-            axes.TryAdd(triggers[0].Axis, nlt);
-        if (triggers.Count > 1 && triggers[1].Axis != HMAxis.None)
-            axes.TryAdd(triggers[1].Axis, nrt);
-
-        if (sticks.Count == 0)
-        {
-            axes[HMAxis.X] = nlx;
-            axes[HMAxis.Y] = nly;
-            axes[HMAxis.Rx] = nrx;
-            axes[HMAxis.Ry] = nry;
-        }
-        if (triggers.Count == 0)
-        {
-            axes.TryAdd(HMAxis.Z, nlt);
-            axes.TryAdd(HMAxis.Rz, nrt);
-        }
-    }
-
     private static void PutI16(byte[] r, int o, short v) { r[o] = (byte)v; r[o + 1] = (byte)(v >> 8); }
     private static void PutU32(byte[] r, int o, uint v)
     {
@@ -954,11 +913,12 @@ public static unsafe class Exports
 
             lock (slot.Sync)
             {
-                FillStandardAxes(slot, nlx, nly, nrx, nry, nlt, nrt);
+                var axes = HMGamepadStateHelpers.StandardAxes(
+                    slot.Profile, nlx, nly, nrx, nry, nlt, nrt);
 
                 var st = new HMGamepadState
                 {
-                    Axes            = slot.Axes,
+                    Axes            = axes,
                     Buttons         = btn,
                     Hat             = hmHat,
                     GyroPitch       = Clamp16(dpsX * 16.0f),
@@ -1056,6 +1016,7 @@ public static unsafe class Exports
                 try { kv.Value.Controller.Dispose(); } catch { }
             }
             s_slots.Clear();
+            try { XboxGip.Shutdown(); } catch { }
             try { s_ctx?.Dispose(); } catch { }
             s_ctx = null;
         }

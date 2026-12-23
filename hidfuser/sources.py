@@ -464,6 +464,11 @@ class SdlJoystickPad:
                 rx = ry = 0.0
         s.lx, s.ly, s.rx, s.ry = lx, ly, rx, ry
         s.lt, s.rt = self._trig(4), self._trig(5)
+        if self.na < 6 and self.vid == GAMESIR_VID and self.pid == 0x1022 and self.nb >= 10:
+            if s.lt == 0.0 and self.lib.SDL_GetJoystickButton(self.js, 8):
+                s.lt = 1.0
+            if s.rt == 0.0 and self.lib.SDL_GetJoystickButton(self.js, 9):
+                s.rt = 1.0
 
     def read_motion(self):
         return None, None
@@ -898,6 +903,104 @@ class GameSirCompanionSource:
             self.dev.close()
         except Exception:
             pass
+
+
+class GameSirGipSource:
+    """Reads IMU, L4/R4/L5/R5/Share/Guide, and triggers from GameSir G7 Pro Xbox GIP telemetry."""
+
+    _G_SCALE = math.pi / (180.0 * 16.4)
+    _A_SCALE = 9.80665 / 8192.0
+
+    def __init__(self, cfg):
+        from . import outputs
+        self.cfg = cfg
+        self.vid = int(str(cfg.get("vid") or GAMESIR_VID), 0)
+        self.pid = int(str(cfg.get("pid") or 0), 0)
+        self.mode = (cfg.get("mode") or "gip").lower()
+        self.name = cfg.get("name") or ("GameSir G7 Pro GIP (%04X:%04X)" % (self.vid, self.pid))
+        open_pid = self.pid
+        if self.mode == "xinput_1000hz" or self.pid == 0x100A:
+            outputs.switch_gip_from_xinput()
+            open_pid = 0
+        exe_path = sys.executable if getattr(sys, "frozen", False) else ""
+        self.handle = outputs.open_gip(self.vid, open_pid, exe_path)
+        self._connected = True
+        self.gyro = (0.0, 0.0, 0.0)
+        self.accel = None
+        self.extras = {}
+        self.triggers = (0.0, 0.0)
+        self.packets = 0
+
+    @staticmethod
+    def parse_gip_payload(payload):
+        """Pure-Python decoder mirroring native/XboxGip.cs DecodeTelemetry (60-byte 0xE0 payload).
+        Returns (gyro_rad_s, accel_mps2, extras_dict, (lt, rt)) or None."""
+        if not payload or len(payload) < 60 or payload[0] != 0xE0:
+            return None
+        raw_gx, raw_gz, raw_gy = struct.unpack_from("<hhh", payload, 13)
+        raw_ax, raw_az, raw_ay = struct.unpack_from("<hhh", payload, 19)
+        gs = GameSirGipSource._G_SCALE
+        asc = GameSirGipSource._A_SCALE
+        gyro = (raw_gx * gs, raw_gy * gs, -raw_gz * gs)
+        accel = (raw_ax * asc, raw_ay * asc, -raw_az * asc)
+        extras = {
+            "lp1": bool(payload[53] & 0x08),
+            "rp1": bool(payload[53] & 0x10),
+            "lp2": bool(payload[54] & 0x01),
+            "rp2": bool(payload[54] & 0x02),
+            "misc": bool(payload[53] & 0x02),
+            "guide": bool(payload[53] & 0x01),
+        }
+        lt_raw = payload[8] if payload[8] > 0 else (payload[55] if payload[55] > 8 else 0)
+        rt_raw = payload[9] if payload[9] > 0 else (payload[56] if payload[56] > 8 else 0)
+        return gyro, accel, extras, (lt_raw / 255.0, rt_raw / 255.0)
+
+    def poll(self):
+        from . import outputs
+        if not self._connected or self.handle < 0:
+            return
+        rc, g, a, ex, trig, pkts = outputs.read_gip(self.handle)
+        if rc < 0:
+            self._connected = False
+            return
+        self.packets = pkts
+        if rc == 1:
+            if g is not None:
+                self.gyro = g
+            if a is not None:
+                self.accel = a
+            if ex is not None:
+                self.extras = ex
+            if trig is not None:
+                self.triggers = trig
+
+    def is_connected(self):
+        return bool(self._connected and self.handle >= 0)
+
+    def read_motion(self):
+        self.poll()
+        return self.gyro, self.accel
+
+    def read_extra_buttons(self):
+        self.poll()
+        return dict(self.extras)
+
+    def read_triggers(self):
+        self.poll()
+        return self.triggers
+
+    def status_text(self):
+        from . import outputs
+        if self.handle < 0:
+            return "XboxGIP closed"
+        return outputs.gip_status(self.handle)
+
+    def close(self):
+        from . import outputs
+        self._connected = False
+        if getattr(self, "handle", -1) >= 0:
+            outputs.close_gip(self.handle)
+            self.handle = -1
 
 
 class FlydigiCompanionSource:

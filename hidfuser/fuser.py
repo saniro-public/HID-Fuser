@@ -42,6 +42,9 @@ class Fuser:
                 ally_matrix=bool(gcfg.get("ally_matrix", False)),
             )
             return g, {"name": g.name, "vid": 0, "pid": 0}, False
+        if kind == "gamesir_gip":
+            g = sources.GameSirGipSource(gcfg)
+            return g, {"name": g.name, "vid": g.vid, "pid": g.pid}, False
         if kind == "gamesir_hid":
             g = sources.GameSirCompanionSource(gcfg)
             return g, {"name": g.name, "vid": g.vid, "pid": g.pid}, False
@@ -66,8 +69,12 @@ class Fuser:
     def _same_companion(self, a_cfg, b_cfg):
         ak = (a_cfg.get("kind") or "").lower()
         bk = (b_cfg.get("kind") or "").lower()
-        if ak not in ("gamesir_hid", "flydigi_hid") or ak != bk:
+        if ak not in ("gamesir_hid", "gamesir_gip", "flydigi_hid") or ak != bk:
             return False
+        if ak == "gamesir_gip":
+            av, apid = int(a_cfg.get("vid") or 0), int(a_cfg.get("pid") or 0)
+            bv, bpid = int(b_cfg.get("vid") or 0), int(b_cfg.get("pid") or 0)
+            return (av == bv) and (apid == bpid or apid == 0 or bpid == 0)
         ap = (a_cfg.get("path") or "").lower()
         bp = (b_cfg.get("path") or "").lower()
         if ap and bp:
@@ -86,6 +93,9 @@ class Fuser:
         if self.gyro is not None and self._same_companion(gcfg, ecfg):
             return self.gyro, {"name": self.gyro.name, "vid": self.gyro.vid, "pid": self.gyro.pid}, True
 
+        if kind == "gamesir_gip":
+            ex = sources.GameSirGipSource(ecfg)
+            return ex, {"name": ex.name, "vid": ex.vid, "pid": ex.pid}, False
         if kind == "gamesir_hid":
             ex = sources.GameSirCompanionSource(ecfg)
             return ex, {"name": ex.name, "vid": ex.vid, "pid": ex.pid}, False
@@ -414,6 +424,18 @@ class Fuser:
                     if ac is not None:
                         s.accel = ac
 
+                # Merge analog trigger fallback from Xbox GIP telemetry (never lowers working SDL triggers)
+                for src_obj in (self.gyro, self.extra):
+                    if src_obj is not None and hasattr(src_obj, "read_triggers"):
+                        try:
+                            glt, grt = src_obj.read_triggers()
+                            if glt > s.lt:
+                                s.lt = glt
+                            if grt > s.rt:
+                                s.rt = grt
+                        except Exception:
+                            pass
+
                 self._maybe_finish_gyro_cal()
 
                 self.out.send(s)
@@ -424,7 +446,12 @@ class Fuser:
                     last_diag = now
                     if self.pad is not None and (self.gyro is not None or self._same_device):
                         try:
-                            self.log("%s | %s" % (self.hid_status, self.out.diagnostics()))
+                            diag_msg = "%s | %s" % (self.hid_status, self.out.diagnostics())
+                            if self.gyro is not None and hasattr(self.gyro, "status_text"):
+                                st_txt = self.gyro.status_text()
+                                if st_txt:
+                                    diag_msg += " | " + st_txt
+                            self.log(diag_msg)
                         except Exception:
                             pass
 

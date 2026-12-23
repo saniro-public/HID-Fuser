@@ -138,24 +138,28 @@ def _is_virtual_marker(text):
     )
 
 
-def _is_virtual_devnode_tree(dev_inst, inst_id, hw_ids):
-    if _is_virtual_marker(inst_id) or any(_is_virtual_marker(h) for h in hw_ids):
-        return True
+def _walk_devnode_ancestors(dev_inst, inst_id, hw_ids, max_depth=8):
+    """Return (is_virtual, ancestor_ids) walking up to max_depth parent devnodes."""
+    ancestors = []
+    is_virt = _is_virtual_marker(inst_id) or any(_is_virtual_marker(h) for h in hw_ids)
     if not dev_inst:
-        return False
+        return is_virt, ancestors
     try:
         cm = _cfgmgr()
         cur = dev_inst
         id_buf = ctypes.create_unicode_buffer(512)
         prop_buf = (ctypes.c_ubyte * 2048)()
-        for _ in range(3):
+        for _ in range(max_depth):
             parent = wintypes.DWORD(0)
             if cm.CM_Get_Parent(ctypes.byref(parent), cur, 0) != 0:
                 break
             cur = parent.value
             if cm.CM_Get_Device_IDW(cur, id_buf, 512, 0) == 0:
-                if _is_virtual_marker(id_buf.value):
-                    return True
+                pid_val = id_buf.value
+                if pid_val:
+                    ancestors.append(pid_val.upper())
+                    if _is_virtual_marker(pid_val):
+                        is_virt = True
             reg_type = wintypes.ULONG(0)
             buf_len = wintypes.ULONG(ctypes.sizeof(prop_buf))
             if cm.CM_Get_DevNode_Registry_PropertyW(
@@ -163,15 +167,23 @@ def _is_virtual_devnode_tree(dev_inst, inst_id, hw_ids):
                 prop_buf, ctypes.byref(buf_len), 0,
             ) == 0 and buf_len.value >= 2:
                 p_hw = _parse_wide_multi(bytes(prop_buf[:buf_len.value]))
-                if any(_is_virtual_marker(h) for h in p_hw):
-                    return True
+                for h in p_hw:
+                    if h:
+                        ancestors.append(h.upper())
+                        if _is_virtual_marker(h):
+                            is_virt = True
     except Exception:
         pass
-    return False
+    return is_virt, ancestors
+
+
+def _is_virtual_devnode_tree(dev_inst, inst_id, hw_ids):
+    is_virt, _ = _walk_devnode_ancestors(dev_inst, inst_id, hw_ids)
+    return is_virt
 
 
 def enumerate_hid_devnodes():
-    """Return list of dicts: {instance_id, path_token, hardware_ids, setup_class, is_virtual} for present HIDClass nodes."""
+    """Return list of dicts: {instance_id, path_token, hardware_ids, ancestor_ids, setup_class, is_virtual} for present HIDClass nodes."""
     if sys.platform != "win32":
         return []
     setupapi = ctypes.windll.setupapi
@@ -233,11 +245,12 @@ def enumerate_hid_devnodes():
             ) and req.value >= 2:
                 hw_ids = _parse_wide_multi(bytes(prop_buf[:req.value]))
 
-            is_virt = _is_virtual_devnode_tree(info.DevInst, inst_id, hw_ids)
+            is_virt, ancestors = _walk_devnode_ancestors(info.DevInst, inst_id, hw_ids)
             out.append({
                 "instance_id": inst_id,
                 "path_token": inst_id.replace("\\", "#").lower(),
                 "hardware_ids": hw_ids,
+                "ancestor_ids": ancestors,
                 "setup_class": cls_name,
                 "is_virtual": is_virt,
             })
@@ -263,6 +276,17 @@ def is_virtual_device_path(path_str):
     return False
 
 
+def _match_devnode_vid_pids(devnode, needles):
+    """Return True if a devnode's own ID, hardware IDs, or parent ancestor IDs match any VID/PID needle.
+    Ancestor matching ensures Xbox GIP child nodes (e.g. HID\\VID_045E&PID_02FF&IG_00) spawned by
+    xboxgip.sys under USB\\VID_3537&PID_105D are cloaked without hiding unrelated Xbox pads."""
+    parts = [devnode.get("instance_id", "")]
+    parts.extend(devnode.get("hardware_ids") or ())
+    parts.extend(devnode.get("ancestor_ids") or ())
+    hay = " ".join(parts).upper()
+    return any(n in hay for n in needles)
+
+
 def physical_instances_for_vid_pids(vid_pid_pairs):
     """Find all physical (non-HIDMaestro/non-ViGEm) HID\\ / BTHHID\\ instance IDs matching {(vid, pid), ...}."""
     needles = set()
@@ -283,8 +307,7 @@ def physical_instances_for_vid_pids(vid_pid_pairs):
         inst_up = d["instance_id"].upper()
         if not (inst_up.startswith("HID\\") or inst_up.startswith("BTHHID\\")):
             continue
-        hay = (d["instance_id"] + " " + " ".join(d["hardware_ids"])).upper()
-        if any(n in hay for n in needles):
+        if _match_devnode_vid_pids(d, needles):
             matched.append(d["instance_id"])
     return matched
 

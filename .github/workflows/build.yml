@@ -18,9 +18,11 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path drivers, build_tmp | Out-Null
           Invoke-WebRequest -Uri "https://github.com/nefarius/HidHide/releases/download/v1.5.230.0/HidHide_1.5.230_x64.exe" -OutFile "drivers/HidHide_Setup.exe"
-          Invoke-WebRequest -Uri "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22-win32-x64.zip" -OutFile "build_tmp/sdl3.zip"
+          Invoke-WebRequest -Uri "https://github.com/libsdl-org/SDL/releases/download/preview-3.5.2/SDL3-3.5.2-win32-x64.zip" -OutFile "build_tmp/sdl3.zip"
           Expand-Archive -Path "build_tmp/sdl3.zip" -DestinationPath "build_tmp/sdl3" -Force
-          Copy-Item "build_tmp/sdl3/SDL3.dll" "drivers/SDL3.dll"
+          $sdlDll = Get-ChildItem -Path "build_tmp/sdl3" -Recurse -Filter "SDL3.dll" | Select-Object -First 1
+          if (-not $sdlDll) { throw "SDL3.dll not found in downloaded archive" }
+          Copy-Item $sdlDll.FullName "drivers/SDL3.dll"
           Invoke-WebRequest -Uri "https://github.com/hifihedgehog/HIDMaestro/releases/download/v2.4.2/HIDMaestro-v2.4.2.zip" -OutFile "build_tmp/hm.zip"
           Expand-Archive -Path "build_tmp/hm.zip" -DestinationPath "build_tmp/hm" -Force
           Copy-Item "build_tmp/hm/HIDMaestro.Core.dll" "drivers/HIDMaestro.Core.dll"

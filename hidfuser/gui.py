@@ -97,6 +97,35 @@ def probe_devices():
             "has_gyro": True,
         }
 
+    # GameSir Xbox GIP devices (e.g. G7 Pro ZZZ 105D/105E, Shadow Ember 109B/109C, Amazon 10BA/10BB, 100A XInput)
+    for gd in outputs.list_gip_devices():
+        mode = (gd.get("mode") or "").lower()
+        if mode not in ("gip", "xinput_1000hz"):
+            continue
+        vid = int(gd.get("vid") or sources.GAMESIR_VID)
+        pid = int(gd.get("pid") or 0)
+        gname = gd.get("name") or ("GameSir G7 Pro (%04X:%04X)" % (vid, pid))
+        tag = "auto-switches from 1000Hz XInput" if mode == "xinput_1000hz" else "Xbox GIP gyro + accel"
+        entry = {
+            "kind": "gamesir_gip",
+            "mode": mode,
+            "name": gname,
+            "match": gname,
+            "vid": vid,
+            "pid": pid,
+            "path": "",
+            "has_gyro": True,
+        }
+        glbl = "GameSir G7 Pro GIP IMU: %s (%04X:%04X)  [%s]" % (gname, vid, pid, tag)
+        if glbl in gyros:
+            glbl = "%s (%s)" % (glbl, mode)
+        gyros[glbl] = dict(entry)
+
+        elbl = "GameSir G7 Pro GIP Extra Buttons: %s (%04X:%04X)  [L4/R4/L5/R5/Share]" % (gname, vid, pid)
+        if elbl in extras:
+            elbl = "%s (%s)" % (elbl, mode)
+        extras[elbl] = dict(entry)
+
     # Companion & raw HID interfaces (does NOT skip VID:PIDs already opened by SDL/XInput!)
     for c in sources.enumerate_companion_hids():
         kind = c["kind"]
@@ -573,6 +602,8 @@ def run_gui(cfg, cfg_path):
             pad_v.set(pick)
 
         # Match previously configured gyro (prefer a different device from pad if multiple exist)
+        sel_pad_entry = st["pads"].get(pad_v.get())
+        pad_is_gamesir = bool(sel_pad_entry and sel_pad_entry.get("vid") == sources.GAMESIR_VID)
         if gyro_v.get() not in st["gyros"]:
             want_kind = (cfg["gyro"].get("kind") or "auto").lower()
             want_gyro = (cfg["gyro"].get("match") or "").lower()
@@ -580,15 +611,18 @@ def run_gui(cfg, cfg_path):
             pick = next(
                 (k for k, d in st["gyros"].items()
                  if (want_kind == "win_sensor" and d.get("kind") == "win_sensor" and d.get("sensor_index") == cfg["gyro"].get("sensor_index", 0))
+                 or (want_kind == "gamesir_gip" and d.get("kind") == "gamesir_gip" and (d["vid"], d["pid"]) == want_vp)
                  or (want_vp != (0, 0) and (d["vid"], d["pid"]) == want_vp)
                  or (want_gyro and want_gyro in d["name"].lower())),
                 None,
             )
+            if pick is None and pad_is_gamesir:
+                pick = next((k for k, d in st["gyros"].items() if d.get("kind") == "gamesir_gip"), None)
             if pick is None:
                 pick = next((k for k in st["gyros"] if k != pad_v.get()), next(iter(st["gyros"].keys()), ""))
             gyro_v.set(pick)
 
-        # Match previously configured extra-button source (default None)
+        # Match previously configured extra-button source (default None, auto-select GIP for GameSir pad)
         if extra_v.get() not in st["extras"]:
             ec = cfg.get("extra") or {}
             want_ekind = (ec.get("kind") or "none").lower()
@@ -604,6 +638,8 @@ def run_gui(cfg, cfg_path):
                      )),
                     None,
                 )
+            if pick is None and pad_is_gamesir and (not want_ekind or want_ekind == "none"):
+                pick = next((k for k, d in st["extras"].items() if d.get("kind") == "gamesir_gip"), None)
             extra_v.set(pick or next(iter(st["extras"].keys()), ""))
 
         update_raw_visibility()
@@ -613,13 +649,15 @@ def run_gui(cfg, cfg_path):
         msg = "Detected %d controller(s), %d gyro source(s), %d extra-button source(s)." % (
             len(st["pads"]), len(st["gyros"]), n_extra
         )
-        has_g7_gip = any(
-            d.get("vid") == sources.GAMESIR_VID and d.get("pid") in sources.GAMESIR_GIP_PIDS
+        has_g7_1022 = any(
+            d.get("vid") == sources.GAMESIR_VID and d.get("pid") == 0x1022
             for d in st["pads"].values()
         )
-        has_gs_companion = any(d.get("kind") == "gamesir_hid" for d in st["gyros"].values())
-        if has_g7_gip and not has_gs_companion:
-            msg += "  Tip: For GameSir G7 Pro gyro/extras, hold Share+Menu ~4s (or Logo+A) to expose its HID mode."
+        has_g7_gip = any(d.get("kind") == "gamesir_gip" for d in st["gyros"].values())
+        if has_g7_1022:
+            msg += "  Tip: GameSir G7 Pro is in HID mode (3537:1022 — no gyro/back buttons). Hold Share+Menu ~4s (or Xbox+M) to return to Xbox/GIP mode for full gyro + L4/R4/L5/R5."
+        elif has_g7_gip:
+            msg += "  Tip: Close GameSir Nexus while fusing so HID Fuser can read G7 Pro GIP gyro & L4/R4/L5/R5."
         status_v.set(msg)
 
     def on_live_state(s):
@@ -659,6 +697,7 @@ def run_gui(cfg, cfg_path):
                 cfg["gyro"]["usage"] = g_entry.get("usage", 0)
                 cfg["gyro"]["sensor_index"] = int(g_entry.get("sensor_index", 0))
                 cfg["gyro"]["ally_matrix"] = bool(g_entry.get("ally_matrix", False))
+                cfg["gyro"]["mode"] = g_entry.get("mode", "")
 
     def start():
         stop()
@@ -694,6 +733,7 @@ def run_gui(cfg, cfg_path):
         if e_entry and e_entry.get("kind", "none") != "none":
             cfg["extra"] = {
                 "kind": e_entry.get("kind", "none"),
+                "mode": e_entry.get("mode", ""),
                 "match": e_entry.get("name", ""),
                 "vid": e_entry.get("vid", 0),
                 "pid": e_entry.get("pid", 0),
@@ -707,6 +747,7 @@ def run_gui(cfg, cfg_path):
         else:
             cfg["extra"] = {
                 "kind": "none",
+                "mode": "",
                 "match": "",
                 "vid": 0,
                 "pid": 0,

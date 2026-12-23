@@ -166,6 +166,34 @@ def _load_bridge():
     lib.hm_win_sensor_close.argtypes = [ctypes.c_int]
     lib.hm_win_sensor_close.restype = ctypes.c_int
 
+    lib.hm_gip_list_json.argtypes = []
+    lib.hm_gip_list_json.restype = ctypes.c_char_p
+
+    lib.hm_gip_switch_from_xinput.argtypes = []
+    lib.hm_gip_switch_from_xinput.restype = ctypes.c_int
+
+    lib.hm_gip_open.argtypes = [ctypes.c_uint16, ctypes.c_uint16, ctypes.c_char_p]
+    lib.hm_gip_open.restype = ctypes.c_int
+
+    lib.hm_gip_read.argtypes = [
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.hm_gip_read.restype = ctypes.c_int
+
+    lib.hm_gip_status.argtypes = [ctypes.c_int]
+    lib.hm_gip_status.restype = ctypes.c_char_p
+
+    lib.hm_gip_close.argtypes = [ctypes.c_int]
+    lib.hm_gip_close.restype = ctypes.c_int
+
+    lib.hm_gip_run_service.argtypes = [ctypes.c_char_p, ctypes.c_uint16, ctypes.c_uint16]
+    lib.hm_gip_run_service.restype = ctypes.c_int
+
     _bridge = lib
     return lib
 
@@ -215,6 +243,83 @@ def close_win_sensor(handle):
             _load_bridge().hm_win_sensor_close(int(handle))
     except Exception:
         pass
+
+
+def list_gip_devices():
+    """Return list of GameSir Xbox GIP / XInput-1000Hz / HID-1022 devices detected via SetupAPI."""
+    try:
+        lib = _load_bridge()
+        raw = lib.hm_gip_list_json()
+        if not raw:
+            return []
+        data = json.loads(raw.decode(errors="replace"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def switch_gip_from_xinput():
+    lib = _load_bridge()
+    return int(lib.hm_gip_switch_from_xinput())
+
+
+def open_gip(vid, pid, exe_path=""):
+    lib = _load_bridge()
+    ep = (exe_path or "").encode("utf-8")
+    h = int(lib.hm_gip_open(int(vid), int(pid), ep))
+    if h < 0:
+        raise RuntimeError("Could not open Xbox GIP telemetry session for %04X:%04X" % (int(vid), int(pid)))
+    return h
+
+
+def read_gip(handle):
+    lib = _load_bridge()
+    gx, gy, gz = ctypes.c_float(0.0), ctypes.c_float(0.0), ctypes.c_float(0.0)
+    ax, ay, az = ctypes.c_float(0.0), ctypes.c_float(0.0), ctypes.c_float(0.0)
+    ex = ctypes.c_uint32(0)
+    lt, rt = ctypes.c_float(0.0), ctypes.c_float(0.0)
+    pkts = ctypes.c_uint32(0)
+    rc = lib.hm_gip_read(
+        int(handle),
+        ctypes.byref(gx), ctypes.byref(gy), ctypes.byref(gz),
+        ctypes.byref(ax), ctypes.byref(ay), ctypes.byref(az),
+        ctypes.byref(ex),
+        ctypes.byref(lt), ctypes.byref(rt),
+        ctypes.byref(pkts),
+    )
+    if rc == 1:
+        mask = ex.value
+        extras = {
+            "lp1": bool(mask & 1),
+            "rp1": bool(mask & 2),
+            "lp2": bool(mask & 4),
+            "rp2": bool(mask & 8),
+            "misc": bool(mask & 16),
+            "guide": bool(mask & 32),
+        }
+        return rc, (gx.value, gy.value, gz.value), (ax.value, ay.value, az.value), extras, (lt.value, rt.value), int(pkts.value)
+    return rc, None, None, None, None, int(pkts.value)
+
+
+def gip_status(handle):
+    try:
+        raw = _load_bridge().hm_gip_status(int(handle))
+        return raw.decode(errors="replace") if raw else ""
+    except Exception:
+        return ""
+
+
+def close_gip(handle):
+    try:
+        if handle >= 0:
+            _load_bridge().hm_gip_close(int(handle))
+    except Exception:
+        pass
+
+
+def run_gip_service(pipe_name, vid=0x3537, pid=0):
+    lib = _load_bridge()
+    return int(lib.hm_gip_run_service(pipe_name.encode("utf-8"), int(vid), int(pid)))
 
 
 def last_error():
