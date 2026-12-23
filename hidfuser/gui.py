@@ -638,7 +638,7 @@ def run_gui(cfg, cfg_path):
                      )),
                     None,
                 )
-            if pick is None and pad_is_gamesir and (not want_ekind or want_ekind == "none"):
+            if pick is None and pad_is_gamesir:
                 pick = next((k for k, d in st["extras"].items() if d.get("kind") == "gamesir_gip"), None)
             extra_v.set(pick or next(iter(st["extras"].keys()), ""))
 

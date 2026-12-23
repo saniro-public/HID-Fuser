@@ -7,13 +7,6 @@ CFG = "config.json"
 
 
 def main():
-    if len(sys.argv) >= 3 and sys.argv[1] == "gipservice":
-        pipe_name = sys.argv[2]
-        vid = int(sys.argv[3]) if len(sys.argv) > 3 else 0x3537
-        pid = int(sys.argv[4]) if len(sys.argv) > 4 else 0
-        outputs.run_gip_service(pipe_name, vid, pid)
-        return
-
     ap = argparse.ArgumentParser(prog="hidfuser")
     ap.add_argument("cmd", choices=["list", "profiles", "run", "gui", "selftest"], nargs="?", default="gui")
     ap.add_argument("-c", "--config", default=CFG)
@@ -126,6 +119,13 @@ def main():
             {"VID_3537&PID_105D"},
         )
         t("xbox gip & ancestor cloak ok (%d gip devs)" % len(gips))
+        import os
+        import subprocess
+        broker_exe = drivers.resource_path("drivers", "GipBroker.exe")
+        assert os.path.exists(broker_exe), "Missing GipBroker.exe at " + broker_exe
+        br = subprocess.run([broker_exe, "--selftest"], timeout=15)
+        assert br.returncode == 0, "GipBroker.exe --selftest failed with rc=%d" % br.returncode
+        t("gipbroker ok")
         with open("selftest.txt", "w") as sf:
             sf.write("OK sdl3_devices=%d hm_profiles=%d win_sensors=%d gip_devs=%d" % (len(devs), len(catalog), len(ws), len(gips)))
         return

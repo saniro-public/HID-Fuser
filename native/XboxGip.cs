@@ -31,11 +31,8 @@ public static unsafe class XboxGip
         new("538DAD8E-3925-457B-ADB4-1FFABB45F014");
     private static readonly Guid CLSID_LegacyBroker =
         new("ACC56A05-E277-4B1E-A43E-7A73E3CD6E6C");
+    // Legacy broker {8604b268-34a6-4b1a-a59f-cdbd8379fd98}
     private static readonly Guid IID_LegacyBroker =
-        new("8604B268-34A6-4B1A-A59F-CDBDF8379FD98"[..36].Replace("F8379FD98", "8379FD98")); // unused fallback guard
-
-    // Correct GUID bytes for legacy broker {8604b268-34a6-4b1a-a59f-cdbd8379fd98}
-    private static readonly Guid IID_LegacyBrokerExact =
         new("8604B268-34A6-4B1A-A59F-CDBD8379FD98");
 
     private const uint DIGCF_PRESENT = 0x02;
@@ -69,6 +66,8 @@ public static unsafe class XboxGip
     private const uint ERROR_ACCESS_DENIED = 5;
     private const uint ERROR_SERVICE_DOES_NOT_EXIST = 1060;
     private const uint ERROR_SERVICE_ALREADY_RUNNING = 1056;
+    private const uint ERROR_SERVICE_MARKED_FOR_DELETE = 1072;
+    private const uint ERROR_SERVICE_EXISTS = 1073;
     private const uint WAIT_OBJECT_0 = 0;
     private const uint WAIT_TIMEOUT = 258;
     private const uint WAIT_FAILED = 0xFFFFFFFF;
@@ -711,7 +710,7 @@ public static unsafe class XboxGip
             uint transferred = 0;
             int started = WriteFile(device, p, 22, out transferred, &op);
             if (started != 0)
-                return GetOverlappedResult(device, &op, out _, 0) != 0;
+                return true;
             if (Marshal.GetLastWin32Error() != ERROR_IO_PENDING)
                 return false;
             return FinishOverlapped(device, &op, 1000, out _);
@@ -746,7 +745,8 @@ public static unsafe class XboxGip
                             Guid bId = IID_GamingDeviceBroker;
                             void** fVtbl = *(void***)factory;
                             var qi = (delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, int>)fVtbl[0];
-                            if (qi(factory, &bId, out IntPtr broker) >= 0 && broker != IntPtr.Zero)
+                            IntPtr broker = IntPtr.Zero;
+                            if (qi(factory, &bId, &broker) >= 0 && broker != IntPtr.Zero)
                             {
                                 try
                                 {
@@ -1081,11 +1081,31 @@ public static unsafe class XboxGip
         if (scm == IntPtr.Zero) return false;
         try
         {
-            string cmd = $"\"{exePath}\" gipservice {pipeShort} {vid} {pid}";
-            IntPtr svc = CreateServiceW(
-                scm, ServiceName, "HID Fuser Xbox GIP Telemetry Broker",
-                SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START,
-                SERVICE_ERROR_NORMAL, cmd, null, IntPtr.Zero, null, null, null);
+            string cmd = $"\"{exePath}\" {pipeShort} {vid} {pid}";
+            IntPtr svc = IntPtr.Zero;
+            for (int attempt = 0; attempt < 15; attempt++)
+            {
+                svc = CreateServiceW(
+                    scm, ServiceName, "HID Fuser Xbox GIP Telemetry Broker",
+                    SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START,
+                    SERVICE_ERROR_NORMAL, cmd, null, IntPtr.Zero, null, null, null);
+                if (svc != IntPtr.Zero)
+                    break;
+                uint err = (uint)Marshal.GetLastWin32Error();
+                if (err == ERROR_SERVICE_EXISTS)
+                {
+                    CleanupStaleService();
+                    Thread.Sleep(100);
+                }
+                else if (err == ERROR_SERVICE_MARKED_FOR_DELETE)
+                {
+                    Thread.Sleep(100);
+                }
+                else
+                {
+                    return false;
+                }
+            }
             if (svc == IntPtr.Zero) return false;
             try
             {

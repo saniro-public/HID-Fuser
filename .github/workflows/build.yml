@@ -27,13 +27,26 @@ jobs:
           Expand-Archive -Path "build_tmp/hm.zip" -DestinationPath "build_tmp/hm" -Force
           Copy-Item "build_tmp/hm/HIDMaestro.Core.dll" "drivers/HIDMaestro.Core.dll"
 
-      - name: Build NativeAOT HmBridge.dll
+      - name: Build NativeAOT HmBridge.dll and GipBroker.exe
         shell: pwsh
         run: |
           $env:PATH = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer;$env:PATH"
           dotnet publish native/HmBridge.csproj -c Release -r win-x64 -o build_tmp/hm_aot
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
           Copy-Item "build_tmp/hm_aot/HmBridge.dll" "drivers/HmBridge.dll"
           Remove-Item "drivers/HIDMaestro.Core.dll" -Force
+          $vsPath = & vswhere.exe -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio VC++ build tools not found" }
+          $vcVars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          @(
+            "@echo off",
+            "call `"%~1`" >nul",
+            "if errorlevel 1 exit /b 1",
+            "cl /nologo /W3 /O2 /MT native\GipBroker.c /Fo:build_tmp\GipBroker.obj /Fe:drivers\GipBroker.exe /link /SUBSYSTEM:WINDOWS kernel32.lib"
+          ) | Set-Content -Encoding ASCII "build_tmp/build_broker.cmd"
+          cmd /c build_tmp\build_broker.cmd "$vcVars"
+          if ($LASTEXITCODE -ne 0) { throw "cl.exe failed to build GipBroker.exe" }
+          Get-Item "drivers/GipBroker.exe" | Select-Object Name, Length
 
       - name: Build standalone HIDFuser.exe
         shell: pwsh

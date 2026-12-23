@@ -922,10 +922,12 @@ class GameSirGipSource:
         if self.mode == "xinput_1000hz" or self.pid == 0x100A:
             outputs.switch_gip_from_xinput()
             open_pid = 0
-        exe_path = sys.executable if getattr(sys, "frozen", False) else ""
-        self.handle = outputs.open_gip(self.vid, open_pid, exe_path)
+        broker_exe = drivers.resource_path("drivers", "GipBroker.exe")
+        if not os.path.exists(broker_exe):
+            broker_exe = ""
+        self.handle = outputs.open_gip(self.vid, open_pid, broker_exe)
         self._connected = True
-        self.gyro = (0.0, 0.0, 0.0)
+        self.gyro = None
         self.accel = None
         self.extras = {}
         self.triggers = (0.0, 0.0)

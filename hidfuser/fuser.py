@@ -447,10 +447,13 @@ class Fuser:
                     if self.pad is not None and (self.gyro is not None or self._same_device):
                         try:
                             diag_msg = "%s | %s" % (self.hid_status, self.out.diagnostics())
-                            if self.gyro is not None and hasattr(self.gyro, "status_text"):
-                                st_txt = self.gyro.status_text()
-                                if st_txt:
-                                    diag_msg += " | " + st_txt
+                            seen_status = set()
+                            for src_obj in (self.gyro, self.extra):
+                                if src_obj is not None and hasattr(src_obj, "status_text") and id(src_obj) not in seen_status:
+                                    seen_status.add(id(src_obj))
+                                    st_txt = src_obj.status_text()
+                                    if st_txt:
+                                        diag_msg += " | " + st_txt
                             self.log(diag_msg)
                         except Exception:
                             pass
