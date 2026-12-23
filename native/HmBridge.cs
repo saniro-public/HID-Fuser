@@ -55,7 +55,6 @@ public static unsafe class Exports
         public readonly Stopwatch Clock = Stopwatch.StartNew();
         public long Frames;
         public long HostOutputs;
-        public long HostFeatureReads;
     }
 
     private static readonly object s_lock = new();
@@ -143,6 +142,7 @@ public static unsafe class Exports
                 }
                 if (installDriver != 0)
                 {
+                    try { HMContext.RemoveAllVirtualControllers(preserveInstall: true); } catch { }
                     s_ctx.InstallDriver();
                 }
                 return s_ctx.AllProfiles.Count;
@@ -437,7 +437,7 @@ public static unsafe class Exports
 
                 // 1. Flydigi stock V2 vendor protocol ONLY if the live device really is vendor-only (0xFFA0).
                 //    Modified firmware that exposes a native HID gamepad is cloned from its real descriptor.
-                bool liveStandardPad = false, liveVendorOnly = false;
+                bool liveStandardPad = false;
                 try
                 {
                     foreach (var d in HMDeviceExtractor.ListDevices())
@@ -445,7 +445,6 @@ public static unsafe class Exports
                         if (d.VendorId != vid || d.ProductId != pid) continue;
                         if (d.DevicePath.Contains("hidmaestro", StringComparison.OrdinalIgnoreCase)) continue;
                         if (d.TopLevelUsagePage == 0x01 && (d.TopLevelUsage == 0x04 || d.TopLevelUsage == 0x05)) liveStandardPad = true;
-                        if (d.TopLevelUsagePage == 0xFFA0) liveVendorOnly = true;
                     }
                 }
                 catch { }
@@ -553,6 +552,7 @@ public static unsafe class Exports
                 MODE_FLYDIGI_V2 => "flydigi-v2",
                 MODE_SINPUT     => "sinput",
                 MODE_EXTRACTED  => "extracted-native",
+                MODE_SONY       => "sony-ds5-usb",
                 _               => "catalog-profile",
             };
             var sb = new StringBuilder(256);
@@ -563,7 +563,6 @@ public static unsafe class Exports
             sb.Append($",\"inputReportSize\":{p.InputReportSize}");
             sb.Append($",\"frames\":{Interlocked.Read(ref slot.Frames)}");
             sb.Append($",\"hostOutputs\":{Interlocked.Read(ref slot.HostOutputs)}");
-            sb.Append($",\"hostFeatureReads\":{Interlocked.Read(ref slot.HostFeatureReads)}");
             sb.Append("}");
             return ReplaceUtf8Buf(ref s_infoJsonPtr, sb.ToString());
         }
@@ -679,6 +678,7 @@ public static unsafe class Exports
 
             d[31] = FlydigiChecksum(d);
             slot.Controller.SubmitRawReport(d);
+            Interlocked.Increment(ref slot.Frames);
         }
     }
 
@@ -750,6 +750,7 @@ public static unsafe class Exports
             WriteI16Le(d, 32, Clamp16((gyroDpsY / 2000.0f) * 32767.0f));
 
             slot.Controller.SubmitRawReport(d);
+            Interlocked.Increment(ref slot.Frames);
         }
     }
 
@@ -978,6 +979,7 @@ public static unsafe class Exports
                     BatteryFull     = true,
                 };
                 slot.Controller.SubmitState(in st);
+                Interlocked.Increment(ref slot.Frames);
             }
             return 0;
         }

@@ -272,8 +272,10 @@ class MaestroOutput:
         if not p:
             return ""
         i = json.loads(p.decode(errors="replace"))
-        txt = "%s | frames %d, host output pkts %d" % (self.profile_id, i.get("frames", 0), i.get("hostOutputs", 0))
-        if self.mode == "catalog-profile" and "dualsense" in self.profile_id and i.get("hostOutputs", 0) == 0:
+        frames = i.get("frames", 0)
+        host_out = i.get("hostOutputs", 0)
+        txt = "%s | frames %d, host output pkts %d" % (self.profile_id, frames, host_out)
+        if self.mode in ("sony-ds5-usb", "catalog-profile") and "dualsense" in self.profile_id and host_out == 0 and frames > 1500:
             txt += " | Steam hasn't talked to it yet: Steam > Settings > Controller > enable PlayStation Support"
         return txt
 

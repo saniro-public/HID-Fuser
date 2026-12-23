@@ -36,6 +36,7 @@ DEFAULT = {
         "z": "misc",
     },
     "rumble_passthrough": True,
+    "hide_physical": True,
     "deadzone": 0.0,
     "rate_hz": 500,
 }

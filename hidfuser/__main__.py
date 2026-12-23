@@ -36,6 +36,10 @@ def main():
             if req not in ids:
                 raise RuntimeError("Missing expected profile in HmBridge: %s" % req)
         t("hmbridge ok (%d embedded, %d catalog)" % (n_prof, len(catalog)))
+        from . import drivers
+        assert drivers._encode_wide_multi([]) == b"\x00\x00\x00\x00"
+        assert drivers._parse_wide_multi(drivers._encode_wide_multi(["a", "b"])) == ["a", "b"]
+        t("hidhide multi-sz ok")
         with open("selftest.txt", "w") as sf:
             sf.write("OK sdl3_devices=%d hm_profiles=%d" % (len(devs), len(catalog)))
         return

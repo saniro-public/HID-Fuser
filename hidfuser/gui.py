@@ -110,6 +110,7 @@ def run_gui(cfg, cfg_path):
 
     st = {
         "fuser": None,
+        "thread": None,
         "pads": OrderedDict(),
         "gyros": OrderedDict(),
         "out_label_to_key": OrderedDict(),
@@ -137,6 +138,7 @@ def run_gui(cfg, cfg_path):
     rate_v = tk.StringVar(value=str(cfg.get("rate_hz", 500)))
     dz_v = tk.StringVar(value=str(cfg.get("deadzone", 0.0)))
     rumble_v = tk.BooleanVar(value=bool(cfg.get("rumble_passthrough", True)))
+    hide_v = tk.BooleanVar(value=bool(cfg.get("hide_physical", True)))
 
     # Extra / back button routing
     emap_cfg = cfg.get("extra_map", {})
@@ -276,11 +278,20 @@ def run_gui(cfg, cfg_path):
             row=r, column=c * 2 + 1, sticky="w", pady=2
         )
 
+    h_row = ttk.Frame(opt_box)
+    h_row.grid(row=2, column=0, sticky="w", pady=(6, 0))
+    ttk.Checkbutton(h_row, text="Hide physical pads (HidHide)", variable=hide_v).pack(side="left", padx=(0, 10))
+    ttk.Label(
+        h_row,
+        text="(if Steam still shows 2 controllers after Start, unplug & replug the physical pad once)",
+        foreground="#555555",
+    ).pack(side="left")
+
     ttk.Label(
         opt_box,
         text="Tip: 'native' sends real DualSense Edge Back Paddles (RB/LB) & Fn Buttons (FR/FL), or real Vader 5 Pro M1-M4, directly to Steam Input.",
         foreground="#555555",
-    ).grid(row=2, column=0, sticky="w", pady=(4, 0))
+    ).grid(row=3, column=0, sticky="w", pady=(4, 0))
 
     # ── 3. Action Bar & Live Fused Monitor ──
     bar = ttk.Frame(main)
@@ -449,13 +460,14 @@ def run_gui(cfg, cfg_path):
         cfg["output"] = out_key
         cfg["extra_map"] = {k: v.get() for k, v in extra_vars.items()}
         cfg["rumble_passthrough"] = bool(rumble_v.get())
+        cfg["hide_physical"] = bool(hide_v.get())
         config.save(cfg, cfg_path)
 
         status_v.set("Starting virtual output (%s)..." % out_v.get())
         fu = Fuser(
             cfg,
-            log=lambda m: root.after(0, lambda msg=m: status_v.set(msg)),
-            on_state=on_live_state,
+            log=lambda m: (root.after(0, lambda msg=m: status_v.set(msg) if st["fuser"] is fu else None) if not fu.stop_evt.is_set() else None),
+            on_state=lambda s: on_live_state(s) if not fu.stop_evt.is_set() else None,
         )
         st["fuser"] = fu
 
@@ -463,19 +475,36 @@ def run_gui(cfg, cfg_path):
             try:
                 fu.run()
             except Exception as e:
-                root.after(0, lambda err=str(e): status_v.set("Error: %s" % err))
+                if not fu.stop_evt.is_set():
+                    root.after(0, lambda err=str(e): status_v.set("Error: %s" % err) if st["fuser"] is fu else None)
 
-        threading.Thread(target=worker, daemon=True).start()
+        t = threading.Thread(target=worker, daemon=True)
+        st["thread"] = t
+        t.start()
 
     def stop():
-        if st["fuser"] is not None:
-            st["fuser"].stop_evt.set()
-            st["fuser"] = None
+        fu = st["fuser"]
+        t = st["thread"]
+        st["fuser"] = None
+        st["thread"] = None
+        if fu is not None:
+            fu.stop_evt.set()
+        if t is not None and t.is_alive():
+            t.join(timeout=3.0)
         status_v.set("Stopped")
+
+    def reset_hh():
+        if st["fuser"] is not None:
+            status_v.set("Stop fusing first before resetting HidHide.")
+            return
+        msg = drivers.reset_hidhide()
+        refresh()
+        status_v.set(msg)
 
     ttk.Button(bar, text="Refresh Devices", command=refresh).pack(side="left", padx=6)
     ttk.Button(bar, text="Start Fusing", command=start).pack(side="left", padx=6)
     ttk.Button(bar, text="Stop", command=stop).pack(side="left", padx=6)
+    ttk.Button(bar, text="Reset HidHide", command=reset_hh).pack(side="left", padx=6)
 
     refresh()
     root.protocol("WM_DELETE_WINDOW", lambda: (stop(), root.destroy()))

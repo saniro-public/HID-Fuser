@@ -172,6 +172,10 @@ def _load_sdl3():
     lib.SDL_GetJoystickHat.restype = ctypes.c_uint8
     lib.SDL_RumbleJoystick.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16, ctypes.c_uint32]
     lib.SDL_RumbleJoystick.restype = ctypes.c_bool
+    lib.SDL_GamepadConnected.argtypes = [ctypes.c_void_p]
+    lib.SDL_GamepadConnected.restype = ctypes.c_bool
+    lib.SDL_JoystickConnected.argtypes = [ctypes.c_void_p]
+    lib.SDL_JoystickConnected.restype = ctypes.c_bool
 
     _sdl = lib
     return lib
@@ -186,15 +190,14 @@ def _is_noise_joystick(d):
 def init(force_reinit=False):
     global _initialized
     lib = _load_sdl3()
-    if force_reinit and _initialized:
-        lib.SDL_Quit()
-        _initialized = False
     if _initialized:
         lib.SDL_PumpEvents()
         lib.SDL_UpdateGamepads()
         return
     lib.SDL_SetHint(b"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", b"1")
     lib.SDL_SetHint(b"SDL_JOYSTICK_HIDAPI", b"1")
+    lib.SDL_SetHint(b"SDL_JOYSTICK_WGI", b"0")
+    lib.SDL_SetHint(b"SDL_JOYSTICK_RAWINPUT", b"0")
     if not lib.SDL_Init(SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK | SDL_INIT_SENSOR | SDL_INIT_EVENTS):
         err = lib.SDL_GetError()
         raise RuntimeError("SDL3 init failed: %s" % (err.decode(errors="replace") if err else "unknown"))
@@ -396,6 +399,9 @@ class SdlPad:
         except Exception:
             pass
 
+    def is_connected(self):
+        return bool(self.gc and self.lib.SDL_GamepadConnected(self.gc))
+
     def close(self):
         if self.gc:
             self.lib.SDL_CloseGamepad(self.gc)
@@ -466,6 +472,9 @@ class SdlJoystickPad:
         except Exception:
             pass
 
+    def is_connected(self):
+        return bool(self.js and self.lib.SDL_JoystickConnected(self.js))
+
     def close(self):
         if self.js:
             self.lib.SDL_CloseJoystick(self.js)
@@ -503,7 +512,11 @@ class RawHidGyro:
         self.gyro = (0.0, 0.0, 0.0)
         self.accel = None
         self.last_raw = None
+        self._connected = True
         self.name = cfg.get("name") or ("Raw HID %04X:%04X" % (self.vid, self.pid))
+
+    def is_connected(self):
+        return bool(self._connected)
 
     def read_motion(self):
         off = int(self.cfg.get("offset", 1))
@@ -511,7 +524,11 @@ class RawHidGyro:
         acc_off = self.cfg.get("accel_offset")
         acc_k = float(self.cfg.get("accel_units_to_mps2", 9.80665 / 4096.0))
         while True:
-            data = self.dev.read(128)
+            try:
+                data = self.dev.read(128)
+            except OSError:
+                self._connected = False
+                return None, None
             if not data:
                 break
             raw = bytes(data)
@@ -525,6 +542,7 @@ class RawHidGyro:
         return self.gyro, self.accel
 
     def close(self):
+        self._connected = False
         try:
             self.dev.close()
         except Exception:

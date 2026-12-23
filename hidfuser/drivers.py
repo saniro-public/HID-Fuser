@@ -23,6 +23,8 @@ IOCTL_GET_BLACKLIST = 0x80016008
 IOCTL_SET_BLACKLIST = 0x8001600C
 IOCTL_GET_ACTIVE    = 0x80016010
 IOCTL_SET_ACTIVE    = 0x80016014
+IOCTL_GET_WLINVERSE = 0x80016018
+IOCTL_SET_WLINVERSE = 0x8001601C
 
 GENERIC_READ = 0x80000000
 GENERIC_WRITE = 0x40000000
@@ -36,6 +38,8 @@ DIGCF_PRESENT = 0x00000002
 DIGCF_ALLCLASSES = 0x00000004
 SPDRP_HARDWAREID = 0x00000001
 SPDRP_CLASS = 0x00000007
+CM_LOCATE_DEVNODE_PHANTOM = 0x00000001
+CM_DRP_HARDWAREID = 0x00000002
 
 
 def resource_path(*parts):
@@ -76,6 +80,7 @@ def ensure_drivers(log=print):
     if sys.platform != "win32":
         return False
     recover_orphan_hiding()
+    recover_disabled_nodes()
     need_hh = not _hidhide_installed()
     if not need_hh:
         return False
@@ -112,19 +117,61 @@ class _SP_DEVINFO_DATA(ctypes.Structure):
 def _parse_wide_multi(raw_bytes):
     if not raw_bytes:
         return []
-    count = len(raw_bytes) // 2
-    chars = ctypes.cast(raw_bytes, ctypes.POINTER(ctypes.c_wchar * count)).contents[:]
-    text = "".join(chars)
+    text = raw_bytes.decode("utf-16-le", errors="ignore")
     return [s for s in text.split("\x00") if s]
 
 
 def _encode_wide_multi(items):
-    joined = "\x00".join(items) + "\x00\x00" if items else "\x00"
+    joined = "\x00".join(items) + "\x00\x00" if items else "\x00\x00"
     return joined.encode("utf-16-le")
 
 
+
+def _is_virtual_marker(text):
+    up = text.upper()
+    return (
+        "HIDMAESTRO" in up
+        or "\\HM_" in up
+        or "HID\\HIDCLASS\\" in up
+        or "VIGEM" in up
+        or "IG_" in up
+    )
+
+
+def _is_virtual_devnode_tree(dev_inst, inst_id, hw_ids):
+    if _is_virtual_marker(inst_id) or any(_is_virtual_marker(h) for h in hw_ids):
+        return True
+    if not dev_inst:
+        return False
+    try:
+        cm = _cfgmgr()
+        cur = dev_inst
+        id_buf = ctypes.create_unicode_buffer(512)
+        prop_buf = (ctypes.c_ubyte * 2048)()
+        for _ in range(3):
+            parent = wintypes.DWORD(0)
+            if cm.CM_Get_Parent(ctypes.byref(parent), cur, 0) != 0:
+                break
+            cur = parent.value
+            if cm.CM_Get_Device_IDW(cur, id_buf, 512, 0) == 0:
+                if _is_virtual_marker(id_buf.value):
+                    return True
+            reg_type = wintypes.ULONG(0)
+            buf_len = wintypes.ULONG(ctypes.sizeof(prop_buf))
+            if cm.CM_Get_DevNode_Registry_PropertyW(
+                cur, CM_DRP_HARDWAREID, ctypes.byref(reg_type),
+                prop_buf, ctypes.byref(buf_len), 0,
+            ) == 0 and buf_len.value >= 2:
+                p_hw = _parse_wide_multi(bytes(prop_buf[:buf_len.value]))
+                if any(_is_virtual_marker(h) for h in p_hw):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def enumerate_hid_devnodes():
-    """Return list of dicts: {instance_id, path_token, hardware_ids, is_virtual} for present HIDClass nodes."""
+    """Return list of dicts: {instance_id, path_token, hardware_ids, setup_class, is_virtual} for present HIDClass nodes."""
     if sys.platform != "win32":
         return []
     setupapi = ctypes.windll.setupapi
@@ -186,19 +233,12 @@ def enumerate_hid_devnodes():
             ) and req.value >= 2:
                 hw_ids = _parse_wide_multi(bytes(prop_buf[:req.value]))
 
-            upper_inst = inst_id.upper()
-            upper_hw = " ".join(hw_ids).upper()
-            is_virt = (
-                "HIDMAESTRO" in upper_inst
-                or "HIDMAESTRO" in upper_hw
-                or "\\HM_" in upper_inst
-                or "HID\\HIDCLASS\\" in upper_inst
-                or "VIGEM" in upper_hw
-            )
+            is_virt = _is_virtual_devnode_tree(info.DevInst, inst_id, hw_ids)
             out.append({
                 "instance_id": inst_id,
                 "path_token": inst_id.replace("\\", "#").lower(),
                 "hardware_ids": hw_ids,
+                "setup_class": cls_name,
                 "is_virtual": is_virt,
             })
     finally:
@@ -224,7 +264,7 @@ def is_virtual_device_path(path_str):
 
 
 def physical_instances_for_vid_pids(vid_pid_pairs):
-    """Find all physical (non-HIDMaestro/non-ViGEm) HIDClass instance IDs matching {(vid, pid), ...}."""
+    """Find all physical (non-HIDMaestro/non-ViGEm) HID\\ / BTHHID\\ instance IDs matching {(vid, pid), ...}."""
     needles = set()
     for vid, pid in vid_pid_pairs:
         if not vid and not pid:
@@ -237,6 +277,11 @@ def physical_instances_for_vid_pids(vid_pid_pairs):
     matched = []
     for d in enumerate_hid_devnodes():
         if d["is_virtual"]:
+            continue
+        if d.get("setup_class", "").upper() in ("KEYBOARD", "MOUSE"):
+            continue
+        inst_up = d["instance_id"].upper()
+        if not (inst_up.startswith("HID\\") or inst_up.startswith("BTHHID\\")):
             continue
         hay = (d["instance_id"] + " " + " ".join(d["hardware_ids"])).upper()
         if any(n in hay for n in needles):
@@ -333,6 +378,17 @@ class _HidHideDevice:
         ret = wintypes.DWORD(0)
         return bool(self._k32.DeviceIoControl(self.handle, IOCTL_SET_ACTIVE, ctypes.byref(val), 1, None, 0, ctypes.byref(ret), None))
 
+    def get_inverse(self):
+        val = ctypes.c_ubyte(0)
+        ret = wintypes.DWORD(0)
+        ok = self._k32.DeviceIoControl(self.handle, IOCTL_GET_WLINVERSE, None, 0, ctypes.byref(val), 1, ctypes.byref(ret), None)
+        return bool(ok and val.value != 0)
+
+    def set_inverse(self, inverse):
+        val = ctypes.c_ubyte(1 if inverse else 0)
+        ret = wintypes.DWORD(0)
+        return bool(self._k32.DeviceIoControl(self.handle, IOCTL_SET_WLINVERSE, ctypes.byref(val), 1, None, 0, ctypes.byref(ret), None))
+
 
 def _current_nt_image_path():
     """Return NT device image path (\\Device\\HarddiskVolumeX\\...) required by HidHide's whitelist."""
@@ -356,15 +412,21 @@ def recover_orphan_hiding():
     if sys.platform != "win32" or not os.path.exists(STATE_FILE):
         return
     try:
-        saved = json.load(open(STATE_FILE, "r"))
+        with open(STATE_FILE, "r") as f:
+            saved = json.load(f)
         added = {s.upper() for s in saved.get("added", [])}
         was_active = saved.get("was_active", False)
+        was_inverse = saved.get("was_inverse", False)
         with _HidHideDevice() as hh:
-            if hh.available and added:
-                cur = [s for s in hh.get_blacklist() if s.upper() not in added]
-                hh.set_blacklist(cur)
+            if hh.available:
+                cur = hh.get_blacklist()
+                if added:
+                    cur = [s for s in cur if s.upper() not in added]
+                    hh.set_blacklist(cur)
                 if not cur and not was_active:
                     hh.set_active(False)
+                if not cur and was_inverse:
+                    hh.set_inverse(True)
         os.remove(STATE_FILE)
     except Exception:
         pass
@@ -377,10 +439,21 @@ def _cfgmgr():
     cm = ctypes.windll.cfgmgr32
     cm.CM_Locate_DevNodeW.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.LPCWSTR, wintypes.ULONG]
     cm.CM_Locate_DevNodeW.restype = wintypes.DWORD
+    cm.CM_Get_Parent.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, wintypes.ULONG]
+    cm.CM_Get_Parent.restype = wintypes.DWORD
+    cm.CM_Get_Device_IDW.argtypes = [wintypes.DWORD, wintypes.LPWSTR, wintypes.ULONG, wintypes.ULONG]
+    cm.CM_Get_Device_IDW.restype = wintypes.DWORD
+    cm.CM_Get_DevNode_Registry_PropertyW.argtypes = [
+        wintypes.DWORD, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
+        ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG), wintypes.ULONG,
+    ]
+    cm.CM_Get_DevNode_Registry_PropertyW.restype = wintypes.DWORD
     cm.CM_Disable_DevNode.argtypes = [wintypes.DWORD, wintypes.ULONG]
     cm.CM_Disable_DevNode.restype = wintypes.DWORD
     cm.CM_Enable_DevNode.argtypes = [wintypes.DWORD, wintypes.ULONG]
     cm.CM_Enable_DevNode.restype = wintypes.DWORD
+    cm.CM_Reenumerate_DevNode.argtypes = [wintypes.DWORD, wintypes.ULONG]
+    cm.CM_Reenumerate_DevNode.restype = wintypes.DWORD
     return cm
 
 
@@ -388,25 +461,70 @@ def _enable_nodes(ids):
     cm = _cfgmgr()
     for inst in ids:
         dn = wintypes.DWORD(0)
-        if cm.CM_Locate_DevNodeW(ctypes.byref(dn), inst, 0) == 0:
+        if cm.CM_Locate_DevNodeW(ctypes.byref(dn), inst, CM_LOCATE_DEVNODE_PHANTOM) == 0:
             cm.CM_Enable_DevNode(dn.value, 0)
+            parent = wintypes.DWORD(0)
+            if cm.CM_Get_Parent(ctypes.byref(parent), dn.value, 0) == 0:
+                cm.CM_Reenumerate_DevNode(parent.value, 0)
 
 
 def recover_disabled_nodes():
-    """Re-enable any HID nodes left disabled by a crashed session."""
+    """Re-enable any HID nodes (including phantom devnodes) left disabled by a previous session."""
     if sys.platform != "win32" or not os.path.exists(DISABLED_FILE):
         return
     try:
-        ids = json.load(open(DISABLED_FILE, "r"))
+        with open(DISABLED_FILE, "r") as f:
+            ids = json.load(f)
         _enable_nodes(ids)
         os.remove(DISABLED_FILE)
     except Exception:
         pass
 
 
+def reset_hidhide(log=print):
+    """Undo HIDFuser's HidHide blacklist entries, disable hiding & inverse mode, and revive disabled nodes."""
+    if sys.platform != "win32":
+        msg = "HidHide unavailable on this OS"
+        log(msg)
+        return msg
+    recover_disabled_nodes()
+    with _HidHideDevice() as hh:
+        if not hh.available:
+            msg = "HidHide driver not available (reboot once if just installed)."
+            log(msg)
+            return msg
+        try:
+            saved_added = set()
+            if os.path.exists(STATE_FILE):
+                try:
+                    with open(STATE_FILE, "r") as f:
+                        saved = json.load(f)
+                    saved_added = {s.upper() for s in saved.get("added", [])}
+                except Exception:
+                    pass
+            cur = hh.get_blacklist()
+            if saved_added:
+                cur = [s for s in cur if s.upper() not in saved_added]
+                hh.set_blacklist(cur)
+            hh.set_inverse(False)
+            hh.set_active(False)
+            try:
+                if os.path.exists(STATE_FILE):
+                    os.remove(STATE_FILE)
+            except Exception:
+                pass
+            msg = "HidHide reset: hiding OFF, inverse OFF, %d blacklist entry(s) cleared." % len(saved_added)
+            log(msg)
+            return msg
+        except Exception as e:
+            msg = "HidHide reset warning: %s" % e
+            log(msg)
+            return msg
+
+
 def replug_instances(instance_ids, log=print):
-    """Software-replug HID nodes (disable -> enable) so handles opened before HidHide blacklisted
-    them (e.g. by an already running Steam) are closed; reopen attempts are then denied."""
+    """Opt-in software-replug of HID nodes (disable -> enable).
+    Disabled by default because wired USB gamepads often drop out until physically replugged."""
     if sys.platform != "win32" or not instance_ids:
         return
     import time
@@ -443,10 +561,12 @@ class Hider:
         self.log = log
         self.added = []
         self.was_active = False
+        self.was_inverse = False
+        self._changed_inverse = False
 
-    def start(self, replug=True):
-        """Blacklist physical HID nodes, then bounce them so apps that already hold open handles
-        (Steam) lose them and are denied on reopen. Returns a human readable status string."""
+    def start(self, replug=False):
+        """Verify our exe is whitelisted and inverse mode is off, then blacklist physical HID nodes.
+        Does NOT software-replug by default so wired USB controllers never drop out."""
         if sys.platform != "win32":
             return "HidHide unavailable on this OS"
         with _HidHideDevice() as hh:
@@ -455,6 +575,13 @@ class Hider:
                 self.log(msg)
                 return msg
             try:
+                self.was_active = hh.get_active()
+                self.was_inverse = hh.get_inverse()
+                self._changed_inverse = False
+                if self.was_inverse:
+                    hh.set_inverse(False)
+                    self._changed_inverse = True
+
                 nt_exe = _current_nt_image_path()
                 if nt_exe:
                     wl = hh.get_whitelist()
@@ -462,39 +589,76 @@ class Hider:
                         wl.append(nt_exe)
                         hh.set_whitelist(wl)
 
+                wl_check = {x.upper() for x in hh.get_whitelist()}
+                inv_now = hh.get_inverse()
+                if not nt_exe or nt_exe.upper() not in wl_check or inv_now:
+                    if self._changed_inverse:
+                        try:
+                            hh.set_inverse(self.was_inverse)
+                        except Exception:
+                            pass
+                        self._changed_inverse = False
+                    msg = "HidHide skipped: could not verify HIDFuser.exe whitelist (leaving physical pad unhidden so it keeps working)"
+                    self.log(msg)
+                    return msg
+
                 targets = physical_instances_for_vid_pids(self.vid_pid_pairs)
+                if not targets:
+                    if self._changed_inverse:
+                        try:
+                            hh.set_inverse(self.was_inverse)
+                        except Exception:
+                            pass
+                        self._changed_inverse = False
+                    msg = "HidHide: no matching physical HID nodes found to hide"
+                    self.log(msg)
+                    return msg
+
                 bl = hh.get_blacklist()
                 existing = {x.upper() for x in bl}
-                self.was_active = hh.get_active()
-                new_nodes = []
                 for inst in targets:
                     if inst.upper() not in existing:
                         bl.append(inst)
                         existing.add(inst.upper())
                         self.added.append(inst)
-                        new_nodes.append(inst)
 
-                if targets:
-                    hh.set_blacklist(bl)
-                    hh.set_active(True)
-                    try:
-                        with open(STATE_FILE, "w") as f:
-                            json.dump({"added": self.added, "was_active": self.was_active}, f)
-                    except Exception:
-                        pass
+                hh.set_blacklist(bl)
+                hh.set_active(True)
+                try:
+                    with open(STATE_FILE, "w") as f:
+                        json.dump({
+                            "added": self.added,
+                            "was_active": self.was_active,
+                            "was_inverse": self.was_inverse,
+                        }, f)
+                except Exception:
+                    pass
+
                 ok_active = hh.get_active()
                 got = {x.upper() for x in hh.get_blacklist()}
                 hidden = [t for t in targets if t.upper() in got]
                 if replug and hidden:
                     replug_instances(hidden, self.log)
-                msg = "HidHide: %s, %d/%d physical HID node(s) hidden%s" % (
-                    "ACTIVE" if ok_active else "NOT ACTIVE", len(hidden), len(targets),
-                    ", replugged for Steam" if (replug and hidden) else "")
-                if not targets:
-                    msg += " (no matching HID nodes found)"
+
+                if ok_active and hidden:
+                    msg = (
+                        "HidHide: ACTIVE (%d/%d physical HID node(s) hidden) — "
+                        "if Steam still shows 2 pads, unplug & replug physical pad once"
+                        % (len(hidden), len(targets))
+                    )
+                else:
+                    msg = "HidHide: %s (%d/%d physical HID node(s) hidden)" % (
+                        "ACTIVE" if ok_active else "NOT ACTIVE", len(hidden), len(targets)
+                    )
                 self.log(msg)
                 return msg
             except Exception as e:
+                if self._changed_inverse:
+                    try:
+                        hh.set_inverse(self.was_inverse)
+                    except Exception:
+                        pass
+                    self._changed_inverse = False
                 msg = "HidHide warning: %s" % e
                 self.log(msg)
                 return msg
@@ -504,15 +668,20 @@ class Hider:
             return
         try:
             with _HidHideDevice() as hh:
-                if hh.available and self.added:
-                    rm = {x.upper() for x in self.added}
-                    bl = [x for x in hh.get_blacklist() if x.upper() not in rm]
-                    hh.set_blacklist(bl)
+                if hh.available:
+                    bl = hh.get_blacklist()
+                    if self.added:
+                        rm = {x.upper() for x in self.added}
+                        bl = [x for x in bl if x.upper() not in rm]
+                        hh.set_blacklist(bl)
                     if not bl and not self.was_active:
                         hh.set_active(False)
+                    if not bl and self.was_inverse and self._changed_inverse:
+                        hh.set_inverse(True)
         except Exception:
             pass
         self.added = []
+        self._changed_inverse = False
         try:
             if os.path.exists(STATE_FILE):
                 os.remove(STATE_FILE)
