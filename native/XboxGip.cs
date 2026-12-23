@@ -599,7 +599,9 @@ public static unsafe class XboxGip
     }
 
     [UnmanagedCallersOnly(EntryPoint = "hm_gip_switch_from_xinput")]
-    public static int SwitchFromXInput()
+    public static int SwitchFromXInput() => SwitchFromXInputCore();
+
+    private static int SwitchFromXInputCore()
     {
         try
         {
@@ -1588,6 +1590,7 @@ public static unsafe class XboxGip
 
     private static void RunClientWorker(GipSlot slot, string exePath)
     {
+        byte* buf = stackalloc byte[64];
         int attempt = 0;
         try
         {
@@ -1623,7 +1626,6 @@ public static unsafe class XboxGip
                         {
                             lock (slot.Sync)
                                 slot.Status = "XboxGIP_Admin (SYSTEM) — waiting for telemetry...";
-                            byte* buf = stackalloc byte[64];
                             bool gotAnyInRun = false;
                             while (!slot.StopRequested)
                             {
@@ -1662,7 +1664,7 @@ public static unsafe class XboxGip
                     Thread.Sleep(400);
                     if (HasXInput1000HzGameSir())
                     {
-                        SwitchFromXInput();
+                        SwitchFromXInputCore();
                         Thread.Sleep(400);
                     }
                     continue;
@@ -1691,7 +1693,7 @@ public static unsafe class XboxGip
                 Thread.Sleep(400);
                 if (HasXInput1000HzGameSir())
                 {
-                    SwitchFromXInput();
+                    SwitchFromXInputCore();
                     Thread.Sleep(400);
                 }
             }
