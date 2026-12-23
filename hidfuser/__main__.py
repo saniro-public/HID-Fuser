@@ -39,9 +39,49 @@ def main():
         from . import drivers
         assert drivers._encode_wide_multi([]) == b"\x00\x00\x00\x00"
         assert drivers._parse_wide_multi(drivers._encode_wide_multi(["a", "b"])) == ["a", "b"]
-        t("hidhide multi-sz ok")
+        assert not drivers._is_virtual_marker("HID\\VID_3537&PID_10C6&IG_00\\7&1234")
+        assert drivers._is_virtual_marker("SWD\\HIDMAESTRO\\HM_0001")
+        t("hidhide checks ok")
+        ws = outputs.list_win_sensors()
+        assert isinstance(ws, list)
+        t("win_sensors ok (%d found)" % len(ws))
+        # Synthetic GameSir 0x12 packet
+        p12 = bytearray(64)
+        p12[0] = 0x12
+        p12[14:16] = (160).to_bytes(2, "big", signed=True)
+        p12[20:22] = (8192).to_bytes(2, "big", signed=True)
+        p12[60] = 0x18
+        p12[63] = 0x03
+        g12, a12, ex12 = sources.GameSirCompanionSource._parse_packet(bytes(p12))
+        assert g12 is not None and a12 is not None and ex12["lp1"] and ex12["rp1"] and ex12["lp2"] and ex12["rp2"]
+        # Synthetic GameSir 0x43 A1 C8 packet
+        p43 = bytearray(37)
+        p43[0:3] = b"\x43\xa1\xc8"
+        p43[5] = 0xC0
+        p43[6] = 0x03
+        p43[17:19] = (8192).to_bytes(2, "big", signed=True)
+        p43[23:25] = (160).to_bytes(2, "big", signed=True)
+        g43, a43, ex43 = sources.GameSirCompanionSource._parse_packet(bytes(p43))
+        assert g43 is not None and a43 is not None and ex43["lp1"] and ex43["rp1"] and ex43["lp2"] and ex43["rp2"]
+        # Synthetic GameSir 0x10 E0 packet
+        p10 = bytearray(64)
+        p10[0] = 0x10
+        p10[4] = 0xE0
+        p10[17:19] = (160).to_bytes(2, "little", signed=True)
+        p10[23:25] = (8192).to_bytes(2, "little", signed=True)
+        p10[57] = 0x18
+        p10[58] = 0x03
+        g10, a10, ex10 = sources.GameSirCompanionSource._parse_packet(bytes(p10))
+        assert g10 is not None and a10 is not None and ex10["lp1"] and ex10["rp1"] and ex10["lp2"] and ex10["rp2"]
+        # Synthetic Raw HID binding evaluation
+        rb = sources.RawHidExtraButtonsSource.eval_bindings(
+            bytes([0x05, 0x00, 0x04]),
+            {"rp1": {"rid": 0x05, "offset": 2, "mask": 0x04, "active_high": True}},
+        )
+        assert rb == {"rp1": True}
+        t("companion parsers ok")
         with open("selftest.txt", "w") as sf:
-            sf.write("OK sdl3_devices=%d hm_profiles=%d" % (len(devs), len(catalog)))
+            sf.write("OK sdl3_devices=%d hm_profiles=%d win_sensors=%d" % (len(devs), len(catalog), len(ws)))
         return
 
     if sys.platform == "win32" and a.cmd not in ("list", "profiles"):

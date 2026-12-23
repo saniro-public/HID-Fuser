@@ -1,9 +1,11 @@
 """Input sources: SDL3 (supports Flydigi Vader 5 Pro paddles/C/Z/LM/RM, OpenPuck/SInput,
 DualSense Edge, Switch Pro/2, Xbox, DirectInput) plus Raw HID gyro & raw passthrough."""
 import ctypes
+import math
 import os
 import struct
 import sys
+import time
 from . import drivers
 from .state import State
 
@@ -547,3 +549,765 @@ class RawHidGyro:
             self.dev.close()
         except Exception:
             pass
+
+
+# ── XInput Companion IMU & Extra-Button Sources ──
+
+GAMESIR_VID = 0x3537
+GAMESIR_GIP_PIDS = {
+    0x1003, 0x1004, 0x100A,
+    0x105D, 0x105E, 0x105F,  # G7 Pro Zenless Zone Zero (ZZZ) edition
+    0x106A, 0x106B,          # G7 Pro Black & Yellow edition
+    0x109B, 0x109C, 0x109D,  # G7 Pro Black / Shadow Ember
+    0x10BA, 0x10BB,          # G7 Pro Amazon edition
+    0x092E, 0x092F, 0x0930, 0x0931,  # G7 Pro BlackPink / BlackRed
+}
+ASUS_ALLY_VID = 0x0B05
+ASUS_ALLY_PIDS = {0x1ABE, 0x1B4C}  # ROG Ally, Ally X, ROG Xbox Ally, Xbox Ally X
+FLYDIGI_VIDS = {0x37D7, 0x04B4}
+
+
+def _decode_hid_path(p):
+    return p.decode(errors="replace") if isinstance(p, (bytes, bytearray)) else str(p or "")
+
+
+def is_asus_ally_present():
+    """Return True if an ASUS ROG Ally / Ally X / Xbox Ally / Xbox Ally X MCU HID is present."""
+    try:
+        import hid
+        return any((d.get("product_id") or 0) in ASUS_ALLY_PIDS for d in hid.enumerate(ASUS_ALLY_VID))
+    except Exception:
+        return False
+
+
+def enumerate_companion_hids():
+    """Enumerate vendor/raw HID interfaces suitable for XInput IMU or extra-button fusion.
+    Unlike the old raw-gyro scanner, this DOES NOT skip VID:PIDs already opened by SDL/XInput."""
+    results = []
+    try:
+        import hid
+    except Exception:
+        return results
+
+    virt_tokens = drivers.virtual_path_tokens()
+    gamesir_best = {}   # (vid, pid) -> (priority, entry)
+    ally_best = {}      # (vid, pid) -> (priority, entry)
+    flydigi_seen = set()
+    raw_seen = set()
+
+    for hd in hid.enumerate():
+        vid = int(hd.get("vendor_id") or 0)
+        pid = int(hd.get("product_id") or 0)
+        if not (vid or pid):
+            continue
+        up = int(hd.get("usage_page") or 0)
+        us = int(hd.get("usage") or 0)
+        # Skip Mice, Keyboards, System Control, Consumer audio/media, Digitizer
+        if (up == 0x01 and us in (0x02, 0x06, 0x80)) or up in (0x0C, 0x0D):
+            continue
+
+        p_raw = hd.get("path")
+        p_str = _decode_hid_path(p_raw)
+        ser = (hd.get("serial_number") or "").upper()
+        if ser.startswith("HM-CTL-") or "hidmaestro" in p_str.lower():
+            continue
+        if any(t and t in p_str.lower() for t in virt_tokens):
+            continue
+
+        nm = (hd.get("product_string") or "").strip() or ("HID %04X:%04X" % (vid, pid))
+        entry = {
+            "name": nm,
+            "vid": vid,
+            "pid": pid,
+            "path": p_str,
+            "usage_page": up,
+            "usage": us,
+        }
+
+        if vid == GAMESIR_VID and (up >= 0xFF00 or up == 0x01):
+            prio = 3 if (up == 0xFFF0 and us == 0x0040) else (2 if up >= 0xFF00 else 1)
+            prev = gamesir_best.get((vid, pid))
+            if prev is None or prio > prev[0]:
+                e = dict(entry, kind="gamesir_hid")
+                gamesir_best[(vid, pid)] = (prio, e)
+            continue
+
+        if vid == ASUS_ALLY_VID and pid in ASUS_ALLY_PIDS:
+            prio = 3 if up == 0xFF31 else (2 if up >= 0xFF00 else 1)
+            prev = ally_best.get((vid, pid))
+            if prev is None or prio > prev[0]:
+                e = dict(entry, kind="asus_ally")
+                ally_best[(vid, pid)] = (prio, e)
+            continue
+
+        if vid in FLYDIGI_VIDS and up == 0xFFA0:
+            key = (vid, pid, up, us)
+            if key not in flydigi_seen:
+                flydigi_seen.add(key)
+                results.append(dict(entry, kind="flydigi_hid"))
+            continue
+
+        # Generic raw/vendor HID (DIY nRF52840, unknown XInput companion HID, etc.)
+        if up >= 0xFF00 or (up == 0x01 and us not in (0x04, 0x05)):
+            key = (vid, pid, up, us)
+            if key not in raw_seen:
+                raw_seen.add(key)
+                results.append(dict(entry, kind="raw_hid"))
+
+    for _, e in gamesir_best.values():
+        results.append(e)
+    for _, e in ally_best.values():
+        results.append(e)
+
+    # Sort known companion devices first for cleaner dropdowns
+    order = {"gamesir_hid": 0, "flydigi_hid": 1, "asus_ally": 2, "raw_hid": 3}
+    results.sort(key=lambda e: (order.get(e["kind"], 9), e["name"].lower(), e["vid"], e["pid"]))
+    return results
+
+
+def _open_hid_matching(vid, pid, path="", usage_page=0, usage=0, prefer_up=0, prefer_us=0):
+    """Open a physical hidapi device matching path or (vid, pid, usage_page, usage)."""
+    import hid
+    virt_tokens = drivers.virtual_path_tokens()
+    candidates = []
+    for d in hid.enumerate(int(vid), int(pid)):
+        p_raw = d.get("path")
+        p_str = _decode_hid_path(p_raw)
+        ser = (d.get("serial_number") or "").upper()
+        if ser.startswith("HM-CTL-") or "hidmaestro" in p_str.lower():
+            continue
+        if any(t and t in p_str.lower() for t in virt_tokens):
+            continue
+        up = int(d.get("usage_page") or 0)
+        us = int(d.get("usage") or 0)
+        if path and p_str.lower() == path.lower():
+            candidates.append((100, p_raw))
+        elif prefer_up and up == prefer_up and (not prefer_us or us == prefer_us):
+            candidates.append((50, p_raw))
+        elif usage_page and up == usage_page and (not usage or us == usage):
+            candidates.append((40, p_raw))
+        elif up >= 0xFF00:
+            candidates.append((20, p_raw))
+        else:
+            candidates.append((10, p_raw))
+
+    candidates.sort(key=lambda x: -x[0])
+    dev = hid.device()
+    if candidates:
+        dev.open_path(candidates[0][1])
+    else:
+        dev.open(int(vid), int(pid))
+    dev.set_nonblocking(True)
+    return dev
+
+
+class WindowsSensorGyro:
+    """Reads built-in IMU (gyrometer + accelerometer) via the Windows Sensor API (HmBridge.dll)."""
+
+    def __init__(self, sensor_index=0, name="Windows IMU Sensor", ally_matrix=False):
+        from . import outputs
+        self.sensor_index = int(sensor_index)
+        self.name = name or ("Windows IMU #%d" % self.sensor_index)
+        self.ally_matrix = bool(ally_matrix)
+        self.handle = outputs.open_win_sensor(self.sensor_index)
+        self.vid = 0
+        self.pid = 0
+        self._connected = True
+        self.gyro = (0.0, 0.0, 0.0)
+        self.accel = None
+
+    def is_connected(self):
+        return bool(self._connected and self.handle >= 0)
+
+    def read_motion(self):
+        from . import outputs
+        if self.handle < 0:
+            self._connected = False
+            return None, None
+        rc, gyro, accel = outputs.read_win_sensor(self.handle)
+        if rc < 0:
+            self._connected = False
+            return None, None
+        if rc == 1 and gyro is not None:
+            gx, gy, gz = gyro
+            if self.ally_matrix:
+                # Match HandheldCompanion XboxROGAllyX.json orientation -> SDL pitch/yaw/roll
+                self.gyro = (gx, gz, -gy)
+            else:
+                self.gyro = (gx, gy, gz)
+        if rc == 1 and accel is not None:
+            ax, ay, az = accel
+            if self.ally_matrix:
+                self.accel = (-ax, az, -ay)
+            else:
+                self.accel = (ax, ay, az)
+        return self.gyro, self.accel
+
+    def close(self):
+        from . import outputs
+        self._connected = False
+        if getattr(self, "handle", -1) >= 0:
+            outputs.close_win_sensor(self.handle)
+            self.handle = -1
+
+
+class GameSirCompanionSource:
+    """Reads IMU + extra buttons (L4/R4/L5/R5/Share/C/Z) from GameSir XInput/native vendor HIDs."""
+
+    _G_SCALE = (1.0 / 16.0) * (math.pi / 180.0)
+    _A_SCALE = 4.0 * 9.80665 / 32768.0
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.vid = int(str(cfg.get("vid") or GAMESIR_VID), 0)
+        self.pid = int(str(cfg.get("pid") or 0), 0)
+        self.path = cfg.get("path") or ""
+        self.usage_page = int(cfg.get("usage_page") or 0)
+        self.usage = int(cfg.get("usage") or 0)
+        self.name = cfg.get("name") or ("GameSir HID %04X:%04X" % (self.vid, self.pid))
+        self.dev = _open_hid_matching(
+            self.vid, self.pid, path=self.path,
+            usage_page=self.usage_page, usage=self.usage,
+            prefer_up=0xFFF0, prefer_us=0x0040,
+        )
+        self._connected = True
+        self._last_hb = 0.0
+        self._last_poll = 0.0
+        self._opened_at = time.perf_counter()
+        self._got_telemetry = False
+        self._seq = 0
+        self._sent_a2 = False
+        self.gyro = (0.0, 0.0, 0.0)
+        self.accel = None
+        self.extras = {}
+
+    @staticmethod
+    def _parse_packet(raw):
+        """Decode GameSir 0x12 enhanced, 0x43 A1 C8 native SDL, or 0x10/0xE0 telemetry packets.
+        Returns (gyro_rad_s | None, accel_mps2 | None, extras_dict | None)."""
+        g_scale = GameSirCompanionSource._G_SCALE
+        a_scale = GameSirCompanionSource._A_SCALE
+
+        # Case 1: XInput enhanced report 0x12 (G7 Pro 8K, Cyclone 2, Tarantula Pro)
+        if len(raw) >= 64 and raw[0] == 0x12:
+            gx, gy, gz = struct.unpack_from(">hhh", raw, 14)
+            ax, ay, az = struct.unpack_from(">hhh", raw, 20)
+            extras = {
+                "lp1": bool(raw[60] & 0x08),
+                "rp1": bool(raw[60] & 0x10),
+                "lp2": bool(raw[63] & 0x01),
+                "rp2": bool(raw[63] & 0x02),
+            }
+            return (gx * g_scale, gy * g_scale, gz * g_scale), (ax * a_scale, ay * a_scale, az * a_scale), extras
+
+        # Case 2: Native SDL report (0x43 A1 C8 ... or A1 C8 ...)
+        if len(raw) >= 28 and (raw[0:3] == b"\x43\xa1\xc8" or raw[0:2] == b"\xa1\xc8"):
+            off = 3 if raw[0] == 0x43 else 2
+            if len(raw) >= off + 26:
+                ax, ay, az = struct.unpack_from(">hhh", raw, off + 14)
+                gx, gy, gz = struct.unpack_from(">hhh", raw, off + 20)
+                extras = {
+                    "lp1": bool(raw[off + 2] & 0x40),
+                    "rp1": bool(raw[off + 2] & 0x80),
+                    "lp2": bool(raw[off + 3] & 0x01),
+                    "rp2": bool(raw[off + 3] & 0x02),
+                    "c":   bool(raw[off + 3] & 0x04),
+                    "z":   bool(raw[off + 3] & 0x08),
+                }
+                return (gx * g_scale, gy * g_scale, gz * g_scale), (ax * a_scale, ay * a_scale, az * a_scale), extras
+
+        # Case 3: G7 Pro 0x10 / 0xE0 telemetry report
+        if len(raw) >= 60 and raw[0] == 0x10 and raw[4] == 0xE0:
+            gx, gy, gz = struct.unpack_from("<hhh", raw, 17)
+            ax, ay, az = struct.unpack_from("<hhh", raw, 23)
+            extras = {
+                "lp1":  bool(raw[57] & 0x08),
+                "rp1":  bool(raw[57] & 0x10),
+                "lp2":  bool(raw[58] & 0x01),
+                "rp2":  bool(raw[58] & 0x02),
+                "misc": bool(raw[57] & 0x02),
+            }
+            return (gx * g_scale, gy * g_scale, gz * g_scale), (ax * a_scale, ay * a_scale, az * a_scale), extras
+
+        return None, None, None
+
+    def _send_heartbeat(self, now):
+        if self.pid == 0x10B8:
+            if not self._sent_a2:
+                self._sent_a2 = True
+                try:
+                    self.dev.write(bytes([0xA2, 0x01]) + bytes(35))
+                except Exception:
+                    pass
+            return
+
+        if now - self._last_hb < 1.0:
+            return
+        self._last_hb = now
+        try:
+            self.dev.write(bytes([0x0F, 0xF2]) + bytes(62))
+        except Exception:
+            pass
+        if not self._got_telemetry and (now - self._opened_at) >= 1.5 and self.pid in GAMESIR_GIP_PIDS:
+            self._seq = (self._seq + 1) & 0xFF
+            try:
+                self.dev.write(bytes([0x0F, 0x00, self._seq, 0x02, 0xF2, 0x00]) + bytes(58))
+            except Exception:
+                pass
+
+    def poll(self):
+        if not self._connected:
+            return
+        now = time.perf_counter()
+        if now - self._last_poll < 0.0005:
+            return
+        self._last_poll = now
+        self._send_heartbeat(now)
+
+        while True:
+            try:
+                data = self.dev.read(128)
+            except OSError:
+                self._connected = False
+                return
+            if not data:
+                break
+            g, a, ex = self._parse_packet(bytes(data))
+            if g is not None:
+                self._got_telemetry = True
+                self.gyro = g
+            if a is not None:
+                self.accel = a
+            if ex is not None:
+                self.extras = ex
+
+    def is_connected(self):
+        return bool(self._connected)
+
+    def read_motion(self):
+        self.poll()
+        return self.gyro, self.accel
+
+    def read_extra_buttons(self):
+        self.poll()
+        return dict(self.extras)
+
+    def close(self):
+        self._connected = False
+        try:
+            self.dev.close()
+        except Exception:
+            pass
+
+
+class FlydigiCompanionSource:
+    """Reads IMU + extra buttons (M1-M4/C/Z/LM/RM/Circle) from Flydigi 0xFFA0 vendor HID."""
+
+    _MAX_RAD = 2000.0 * (math.pi / 180.0)
+    _ACC_SCALE = 9.80665 / 4096.0
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.vid = int(str(cfg.get("vid") or 0x37D7), 0)
+        self.pid = int(str(cfg.get("pid") or 0), 0)
+        self.path = cfg.get("path") or ""
+        self.name = cfg.get("name") or ("Flydigi HID %04X:%04X" % (self.vid, self.pid))
+        self.dev = _open_hid_matching(
+            self.vid, self.pid, path=self.path,
+            prefer_up=0xFFA0,
+        )
+        self._connected = True
+        self._last_poll = 0.0
+        self.gyro = (0.0, 0.0, 0.0)
+        self.accel = None
+        self.extras = {}
+
+    def poll(self):
+        if not self._connected:
+            return
+        now = time.perf_counter()
+        if now - self._last_poll < 0.0005:
+            return
+        self._last_poll = now
+
+        while True:
+            try:
+                data = self.dev.read(64)
+            except OSError:
+                self._connected = False
+                return
+            if not data:
+                break
+            raw = bytes(data)
+            if len(raw) >= 32 and raw[0] == 0x5A and raw[1] == 0xA5 and raw[2] == 0xEF:
+                gx, gz_neg, gy = struct.unpack_from("<hhh", raw, 17)
+                ax, az_neg, ay = struct.unpack_from("<hhh", raw, 23)
+                k = self._MAX_RAD / 32767.0
+                self.gyro = (gx * k, gy * k, -gz_neg * k)
+                self.accel = (ax * self._ACC_SCALE, ay * self._ACC_SCALE, -az_neg * self._ACC_SCALE)
+                b13, b14 = raw[13], raw[14]
+                self.extras = {
+                    "c":      bool(b13 & 0x01),
+                    "z":      bool(b13 & 0x02),
+                    "rp1":    bool(b13 & 0x04),
+                    "lp1":    bool(b13 & 0x08),
+                    "rp2":    bool(b13 & 0x10),
+                    "lp2":    bool(b13 & 0x20),
+                    "lm":     bool(b13 & 0x40),
+                    "rm":     bool(b13 & 0x80),
+                    "circle": bool(b14 & 0x01),
+                }
+
+    def is_connected(self):
+        return bool(self._connected)
+
+    def read_motion(self):
+        self.poll()
+        return self.gyro, self.accel
+
+    def read_extra_buttons(self):
+        self.poll()
+        return dict(self.extras)
+
+    def close(self):
+        self._connected = False
+        try:
+            self.dev.close()
+        except Exception:
+            pass
+
+
+class AsusAllyExtraSource:
+    """Reads ASUS ROG Ally / Ally X / Xbox Ally / Xbox Ally X extra buttons (M1/M2/CC/AC/Library).
+    Opens the 0x5A vendor HID best-effort (so Armoury Crate won't block startup) and also polls
+    VK_F18 (M1 -> lp1) and VK_F17 (M2 -> rp1) via GetAsyncKeyState on Windows."""
+
+    _M1F18_M2F17 = bytes([
+        0x5A, 0xD1, 0x02, 0x08, 0x2C, 0x02, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x30,
+    ]) + bytes(34)
+
+    _M1M2_DEFAULT = bytes([
+        0x5A, 0xD1, 0x02, 0x08, 0x2C, 0x02, 0x00, 0x8E,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x8E, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x8F,
+    ]) + bytes(34)
+
+    _FLUSH = bytes([0x5A, 0xD1, 0x0A, 0x01]) + bytes(60)
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.vid = int(str(cfg.get("vid") or ASUS_ALLY_VID), 0)
+        self.pid = int(str(cfg.get("pid") or 0x1B4C), 0)
+        self.path = cfg.get("path") or ""
+        self.name = cfg.get("name") or ("ASUS ROG Ally Extra Buttons (%04X:%04X)" % (self.vid, self.pid))
+        self.remap = bool(cfg.get("remap_ally_m1m2", True))
+        self.dev = None
+        self._remapped = False
+        self._connected = True
+        self._pulses = {}  # btn_key -> deadline (perf_counter)
+        self._rp2_held = False
+
+        try:
+            self.dev = _open_hid_matching(self.vid, self.pid, path=self.path, prefer_up=0xFF31)
+            if self.remap:
+                try:
+                    self.dev.send_feature_report(self._M1F18_M2F17)
+                    self.dev.send_feature_report(self._FLUSH)
+                    self._remapped = True
+                except Exception:
+                    pass
+        except Exception:
+            self.dev = None
+
+    def is_connected(self):
+        return bool(self._connected)
+
+    def read_extra_buttons(self):
+        now = time.perf_counter()
+        if self.dev is not None:
+            while True:
+                try:
+                    data = self.dev.read(64)
+                except OSError:
+                    try:
+                        self.dev.close()
+                    except Exception:
+                        pass
+                    self.dev = None
+                    break
+                if not data:
+                    break
+                raw = bytes(data)
+                if not raw:
+                    continue
+                code = raw[1] if (len(raw) >= 2 and raw[0] == 0x5A) else raw[0]
+                if code == 165:
+                    self._pulses["lp1"] = now + 0.08
+                elif code == 166:
+                    self._pulses["lp2"] = now + 0.08
+                elif code == 56:
+                    self._pulses["rp2"] = now + 0.08
+                elif code == 167:
+                    self._rp2_held = True
+                elif code == 168:
+                    self._rp2_held = False
+                elif code in (147, 0xA0, 0xA4):
+                    self._pulses["misc"] = now + 0.08
+
+        out = {k: (now < dl) for k, dl in list(self._pulses.items())}
+        if self._rp2_held:
+            out["rp2"] = True
+
+        if sys.platform == "win32":
+            try:
+                u32 = ctypes.windll.user32
+                if u32.GetAsyncKeyState(0x81) & 0x8000:  # VK_F18 -> M1
+                    out["lp1"] = True
+                if u32.GetAsyncKeyState(0x80) & 0x8000:  # VK_F17 -> M2
+                    out["rp1"] = True
+            except Exception:
+                pass
+        return out
+
+    def close(self):
+        self._connected = False
+        if self.dev is not None:
+            if self._remapped:
+                try:
+                    self.dev.send_feature_report(self._M1M2_DEFAULT)
+                    self.dev.send_feature_report(self._FLUSH)
+                except Exception:
+                    pass
+            try:
+                self.dev.close()
+            except Exception:
+                pass
+            self.dev = None
+
+
+class SdlExtraButtonsSource:
+    """Uses any 3rd SDL gamepad/joystick as an extra-button source."""
+
+    _EXTRA_ONLY = ("rp1", "lp1", "rp2", "lp2", "c", "z", "misc", "touchpad")
+    _FALLBACK_MAP = {
+        "a": "rp1", "b": "lp1", "x": "rp2", "y": "lp2",
+        "lb": "c", "rb": "z", "back": "misc", "start": "touchpad",
+    }
+
+    def __init__(self, dev_info):
+        self.pad = open_pad(dev_info)
+        self.name = self.pad.name
+        self.vid = self.pad.vid
+        self.pid = self.pad.pid
+        self.path = self.pad.path
+        self._use_native = bool(
+            dev_info.get("has_paddles")
+            or dev_info.get("has_extra")
+            or (not dev_info.get("is_gamepad") and getattr(self.pad, "nb", 0) > 11)
+        )
+        self._scratch = State()
+
+    def is_connected(self):
+        return self.pad.is_connected()
+
+    def read_extra_buttons(self):
+        self.pad.read_pad(self._scratch, deadzone=0.0)
+        b = self._scratch.buttons
+        if self._use_native:
+            return {k: bool(b.get(k)) for k in self._EXTRA_ONLY}
+        return {dst: bool(b.get(src)) for src, dst in self._FALLBACK_MAP.items()}
+
+    def close(self):
+        self.pad.close()
+
+
+class RawHidExtraButtonsSource:
+    """Reads user-learned button bits from any raw/vendor HID device."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.vid = int(str(cfg.get("vid") or 0), 0)
+        self.pid = int(str(cfg.get("pid") or 0), 0)
+        self.path = cfg.get("path") or ""
+        self.usage_page = int(cfg.get("usage_page") or 0)
+        self.usage = int(cfg.get("usage") or 0)
+        self.name = cfg.get("name") or ("Raw HID Extra %04X:%04X" % (self.vid, self.pid))
+        self.bindings = dict(cfg.get("bindings") or {})
+        self.heartbeat = b""
+        hb_hex = (cfg.get("heartbeat_hex") or "").replace(" ", "").strip()
+        if hb_hex:
+            try:
+                self.heartbeat = bytes.fromhex(hb_hex)
+            except ValueError:
+                self.heartbeat = b""
+        self.dev = _open_hid_matching(
+            self.vid, self.pid, path=self.path,
+            usage_page=self.usage_page, usage=self.usage,
+        )
+        self._connected = True
+        self._last_hb = 0.0
+        self.extras = {}
+
+    @staticmethod
+    def eval_bindings(raw, bindings):
+        """Evaluate {btn_key: {'rid': int|None, 'offset': int, 'mask': int, 'active_high': bool}}."""
+        out = {}
+        if not raw or not bindings:
+            return out
+        rid = raw[0]
+        for key, spec in bindings.items():
+            if not isinstance(spec, dict):
+                continue
+            want_rid = spec.get("rid")
+            if want_rid is not None and rid != int(want_rid):
+                continue
+            off = int(spec.get("offset", -1))
+            mask = int(spec.get("mask", 0))
+            if off < 0 or off >= len(raw) or mask == 0:
+                continue
+            active_high = bool(spec.get("active_high", True))
+            bit_set = bool(raw[off] & mask)
+            out[key] = bit_set if active_high else (not bit_set)
+        return out
+
+    def is_connected(self):
+        return bool(self._connected)
+
+    def read_extra_buttons(self):
+        if not self._connected:
+            return {}
+        if self.heartbeat:
+            now = time.perf_counter()
+            if now - self._last_hb >= 1.0:
+                self._last_hb = now
+                try:
+                    self.dev.write(self.heartbeat)
+                except Exception:
+                    pass
+        while True:
+            try:
+                data = self.dev.read(128)
+            except OSError:
+                self._connected = False
+                return {}
+            if not data:
+                break
+            updates = self.eval_bindings(bytes(data), self.bindings)
+            if updates:
+                self.extras.update(updates)
+        return dict(self.extras)
+
+    def close(self):
+        self._connected = False
+        try:
+            self.dev.close()
+        except Exception:
+            pass
+
+
+def learn_hid_button_bit(spec, baseline_s=0.45, capture_s=1.2, on_stage=None):
+    """Capture baseline vs held packets on a raw HID and return the single cleanest flipped bit:
+    {'rid': int, 'offset': int, 'mask': int, 'active_high': bool}, or None."""
+    vid = int(str(spec.get("vid") or 0), 0)
+    pid = int(str(spec.get("pid") or 0), 0)
+    path = spec.get("path") or ""
+    up = int(spec.get("usage_page") or 0)
+    us = int(spec.get("usage") or 0)
+    hb_hex = (spec.get("heartbeat_hex") or "").replace(" ", "").strip()
+    hb = b""
+    if hb_hex:
+        try:
+            hb = bytes.fromhex(hb_hex)
+        except ValueError:
+            hb = b""
+
+    dev = _open_hid_matching(vid, pid, path=path, usage_page=up, usage=us)
+    try:
+        if hb:
+            try:
+                dev.write(hb)
+            except Exception:
+                pass
+        if on_stage:
+            on_stage("baseline")
+        baseline = {}  # rid -> list[bytes]
+        t_end = time.perf_counter() + baseline_s
+        while time.perf_counter() < t_end:
+            data = dev.read(128)
+            if data:
+                raw = bytes(data)
+                baseline.setdefault(raw[0], []).append(raw)
+            else:
+                time.sleep(0.002)
+
+        # Find bits that stay strictly constant during baseline per report ID
+        const_bits = {}  # (rid, off, mask) -> baseline_bit (bool)
+        for rid, pkts in baseline.items():
+            if not pkts:
+                continue
+            min_len = min(len(p) for p in pkts)
+            for off in range(1, min_len):
+                first = pkts[0][off]
+                for bit in range(8):
+                    mask = 1 << bit
+                    val = bool(first & mask)
+                    if all(bool(p[off] & mask) == val for p in pkts):
+                        const_bits[(rid, off, mask)] = val
+
+        if on_stage:
+            on_stage("hold")
+        held_counts = {}  # (rid, off, mask) -> [flipped_count, total_count]
+        last_hb = time.perf_counter()
+        t_end = time.perf_counter() + capture_s
+        while time.perf_counter() < t_end:
+            if hb and time.perf_counter() - last_hb >= 1.0:
+                last_hb = time.perf_counter()
+                try:
+                    dev.write(hb)
+                except Exception:
+                    pass
+            data = dev.read(128)
+            if data:
+                raw = bytes(data)
+                rid = raw[0]
+                for (b_rid, off, mask), base_val in const_bits.items():
+                    if b_rid != rid or off >= len(raw):
+                        continue
+                    cur = bool(raw[off] & mask)
+                    rec = held_counts.setdefault((b_rid, off, mask), [0, 0])
+                    rec[1] += 1
+                    if cur != base_val:
+                        rec[0] += 1
+            else:
+                time.sleep(0.002)
+
+        best = None
+        best_score = (0.0, 0)
+        for key, (flips, total) in held_counts.items():
+            if flips < 3 or total <= 0:
+                continue
+            ratio = flips / float(total)
+            score = (round(ratio, 3), flips)
+            if score > best_score:
+                best_score = score
+                best = (key, const_bits[key])
+
+        if best is None:
+            return None
+        (rid, off, mask), base_val = best
+        return {
+            "rid": int(rid),
+            "offset": int(off),
+            "mask": int(mask),
+            "active_high": (not base_val),
+        }
+    finally:
+        try:
+            dev.close()
+        except Exception:
+            pass
+

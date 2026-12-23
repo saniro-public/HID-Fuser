@@ -16,14 +16,35 @@ class Fuser:
         self.stop_evt = threading.Event()
         self.pad = None
         self.gyro = None
+        self.extra = None
+        self.pad_info = None
+        self.gyro_info = None
+        self.extra_info = None
+        self._same_device = False
+        self._shared_gyro_extra = False
         self.out = None
         self.hider = None
 
     def _open_gyro_source(self, pad_info=None):
-        gcfg = self.cfg["gyro"]
-        if gcfg.get("raw_hid"):
-            g = sources.RawHidGyro(gcfg["raw_hid"])
+        gcfg = self.cfg.get("gyro") or {}
+        kind = (gcfg.get("kind") or "auto").lower()
+        if kind == "win_sensor":
+            g = sources.WindowsSensorGyro(
+                sensor_index=gcfg.get("sensor_index", 0),
+                name=gcfg.get("match") or "Windows IMU Sensor",
+                ally_matrix=bool(gcfg.get("ally_matrix", False)),
+            )
+            return g, {"name": g.name, "vid": 0, "pid": 0}, False
+        if kind == "gamesir_hid":
+            g = sources.GameSirCompanionSource(gcfg)
             return g, {"name": g.name, "vid": g.vid, "pid": g.pid}, False
+        if kind == "flydigi_hid":
+            g = sources.FlydigiCompanionSource(gcfg)
+            return g, {"name": g.name, "vid": g.vid, "pid": g.pid}, False
+        if kind == "raw_hid" or gcfg.get("raw_hid"):
+            g = sources.RawHidGyro(gcfg.get("raw_hid") or gcfg)
+            return g, {"name": g.name, "vid": g.vid, "pid": g.pid}, False
+
         gyro_dev = sources.find_device(gcfg, require_gyro=True)
         if gyro_dev is None and gcfg.get("match"):
             # Fall back to name match without require_gyro check in case sensor opens on init
@@ -33,6 +54,49 @@ class Fuser:
                 return self.pad, {"name": self.pad.name, "vid": self.pad.vid, "pid": self.pad.pid}, True
             g = sources.open_pad(gyro_dev)
             return g, {"name": g.name, "vid": g.vid, "pid": g.pid}, False
+        return None, None, False
+
+    def _same_companion(self, a_cfg, b_cfg):
+        ak = (a_cfg.get("kind") or "").lower()
+        bk = (b_cfg.get("kind") or "").lower()
+        if ak not in ("gamesir_hid", "flydigi_hid") or ak != bk:
+            return False
+        ap = (a_cfg.get("path") or "").lower()
+        bp = (b_cfg.get("path") or "").lower()
+        if ap and bp:
+            return ap == bp
+        av, apid = int(a_cfg.get("vid") or 0), int(a_cfg.get("pid") or 0)
+        bv, bpid = int(b_cfg.get("vid") or 0), int(b_cfg.get("pid") or 0)
+        return bool((av or apid) and (av, apid) == (bv, bpid))
+
+    def _open_extra_source(self):
+        ecfg = self.cfg.get("extra") or {}
+        kind = (ecfg.get("kind") or "none").lower()
+        if not kind or kind == "none":
+            return None, None, False
+
+        gcfg = self.cfg.get("gyro") or {}
+        if self.gyro is not None and self._same_companion(gcfg, ecfg):
+            return self.gyro, {"name": self.gyro.name, "vid": self.gyro.vid, "pid": self.gyro.pid}, True
+
+        if kind == "gamesir_hid":
+            ex = sources.GameSirCompanionSource(ecfg)
+            return ex, {"name": ex.name, "vid": ex.vid, "pid": ex.pid}, False
+        if kind == "flydigi_hid":
+            ex = sources.FlydigiCompanionSource(ecfg)
+            return ex, {"name": ex.name, "vid": ex.vid, "pid": ex.pid}, False
+        if kind == "asus_ally":
+            ex = sources.AsusAllyExtraSource(ecfg)
+            return ex, {"name": ex.name, "vid": ex.vid, "pid": ex.pid}, False
+        if kind == "sdl":
+            ex_dev = sources.find_device(ecfg, require_gyro=False)
+            if ex_dev is None:
+                return None, None, False
+            ex = sources.SdlExtraButtonsSource(ex_dev)
+            return ex, {"name": ex.name, "vid": ex.vid, "pid": ex.pid}, False
+        if kind == "raw_hid":
+            ex = sources.RawHidExtraButtonsSource(ecfg)
+            return ex, {"name": ex.name, "vid": ex.vid, "pid": ex.pid}, False
         return None, None, False
 
     def _resolve_inputs(self):
@@ -58,7 +122,20 @@ class Fuser:
             self.gyro_info = dict(self.pad_info)
             self._same_device = True
 
+        self.extra = None
+        self.extra_info = None
+        self._shared_gyro_extra = False
+        try:
+            self.extra, self.extra_info, self._shared_gyro_extra = self._open_extra_source()
+        except Exception as e:
+            self.log("WARNING: could not open extra-button source (%s); continuing without it." % e)
+
     def _close_inputs(self):
+        if self.extra is not None and self.extra is not self.gyro and self.extra is not self.pad:
+            try:
+                self.extra.close()
+            except Exception:
+                pass
         if self.gyro is not None and self.gyro is not self.pad:
             try:
                 self.gyro.close()
@@ -69,7 +146,7 @@ class Fuser:
                 self.pad.close()
             except Exception:
                 pass
-        self.pad = self.gyro = None
+        self.pad = self.gyro = self.extra = None
 
     def _open_output(self):
         out_key = outputs.normalize_output_key(self.cfg.get("output", "dualsense-edge"))
@@ -132,12 +209,23 @@ class Fuser:
             self.log("Physical pad unplugged — waiting for reconnect (virtual controller stays active)...")
 
         if self.gyro is not None and self.gyro is not self.pad and not self.gyro.is_connected():
+            was_shared = self._shared_gyro_extra or (self.extra is self.gyro)
             try:
                 self.gyro.close()
             except Exception:
                 pass
             self.gyro = None
+            if was_shared:
+                self.extra = None
             self.log("Gyro device unplugged — waiting for reconnect...")
+
+        if self.extra is not None and self.extra is not self.gyro and self.extra is not self.pad and not self.extra.is_connected():
+            try:
+                self.extra.close()
+            except Exception:
+                pass
+            self.extra = None
+            self.log("Extra-button device unplugged — waiting for reconnect...")
 
         if self.pad is None:
             try:
@@ -158,9 +246,41 @@ class Fuser:
                 if g is not None:
                     self.gyro = g
                     self.gyro_info = g_info
+                    if self._shared_gyro_extra:
+                        self.extra = g
+                        self.extra_info = dict(g_info)
                     self.log("Reconnected gyro: %s" % self.gyro.name)
             except Exception:
                 pass
+
+        ecfg = self.cfg.get("extra") or {}
+        if self.extra is None and (ecfg.get("kind") or "none").lower() != "none" and not self._shared_gyro_extra:
+            try:
+                ex, ex_info, _ = self._open_extra_source()
+                if ex is not None:
+                    self.extra = ex
+                    self.extra_info = ex_info
+                    self.log("Reconnected extra buttons: %s" % self.extra.name)
+            except Exception:
+                pass
+
+    def _collect_hide_targets(self):
+        """Return physical (vid, pid) pairs to cloak via HidHide.
+        Never includes (0, 0) Windows Sensors or ASUS 0x0B05 MCU extra-button interfaces."""
+        pairs = []
+        if self.pad_info and (self.pad_info["vid"] or self.pad_info["pid"]):
+            pairs.append((self.pad_info["vid"], self.pad_info["pid"]))
+        gkind = ((self.cfg.get("gyro") or {}).get("kind") or "auto").lower()
+        if gkind not in ("win_sensor",) and self.gyro_info:
+            vp = (self.gyro_info["vid"], self.gyro_info["pid"])
+            if vp != (0, 0) and vp not in pairs:
+                pairs.append(vp)
+        ekind = ((self.cfg.get("extra") or {}).get("kind") or "none").lower()
+        if ekind == "sdl" and self.extra_info:
+            vp = (self.extra_info["vid"], self.extra_info["pid"])
+            if vp != (0, 0) and vp[0] != sources.ASUS_ALLY_VID and vp not in pairs:
+                pairs.append(vp)
+        return pairs
 
     def run(self):
         drivers.recover_disabled_nodes()
@@ -171,10 +291,7 @@ class Fuser:
         try:
             # 2. Cloak physical HID interfaces from Steam/games (without software-disabling USB pads)
             if self.cfg.get("hide_physical", True):
-                vid_pids = [
-                    (self.pad_info["vid"], self.pad_info["pid"]),
-                    (self.gyro_info["vid"], self.gyro_info["pid"]),
-                ]
+                vid_pids = self._collect_hide_targets()
                 self.hider = drivers.Hider(vid_pids, log=self.log)
                 self.hid_status = self.hider.start(replug=False) or ""
             else:
@@ -183,9 +300,10 @@ class Fuser:
             # 3. Create virtual fused controller
             self._open_output()
             self.out.prime(State())
+            extra_txt = (" | Extra: %s" % self.extra.name) if self.extra is not None else ""
             self.log(
-                "Active — Pad: %s | Gyro: %s | Output: %s | %s"
-                % (self.pad.name, self.gyro.name, self.out.display_name, self.hid_status)
+                "Active — Pad: %s | Gyro: %s%s | Output: %s | %s"
+                % (self.pad.name, self.gyro.name, extra_txt, self.out.display_name, self.hid_status)
             )
 
             rate = max(60, min(1000, int(self.cfg.get("rate_hz", 500))))
@@ -207,9 +325,17 @@ class Fuser:
 
                 if self.pad is not None:
                     self.pad.read_pad(s, deadzone=dz)
-                    self._apply_extra_map(s)
                 else:
                     self._zero_pad(s)
+
+                if self.extra is not None:
+                    ex_btns = self.extra.read_extra_buttons()
+                    if ex_btns:
+                        for k, val in ex_btns.items():
+                            if val and k in s.buttons:
+                                s.buttons[k] = True
+
+                self._apply_extra_map(s)
 
                 if self.gyro is not None:
                     gy, ac = self.gyro.read_motion()

@@ -149,8 +149,72 @@ def _load_bridge():
     lib.hm_shutdown.argtypes = []
     lib.hm_shutdown.restype = None
 
+    lib.hm_win_sensors_json.argtypes = []
+    lib.hm_win_sensors_json.restype = ctypes.c_char_p
+
+    lib.hm_win_sensor_open.argtypes = [ctypes.c_int]
+    lib.hm_win_sensor_open.restype = ctypes.c_int
+
+    lib.hm_win_sensor_read.argtypes = [
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.hm_win_sensor_read.restype = ctypes.c_int
+
+    lib.hm_win_sensor_close.argtypes = [ctypes.c_int]
+    lib.hm_win_sensor_close.restype = ctypes.c_int
+
     _bridge = lib
     return lib
+
+
+def list_win_sensors():
+    """Return list of Windows Sensor API gyrometers: [{'index': int, 'name': str, 'hasAccel': bool}, ...]."""
+    try:
+        lib = _load_bridge()
+        raw = lib.hm_win_sensors_json()
+        if not raw:
+            return []
+        data = json.loads(raw.decode(errors="replace"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def open_win_sensor(index):
+    lib = _load_bridge()
+    h = int(lib.hm_win_sensor_open(int(index)))
+    if h < 0:
+        raise RuntimeError("Could not open Windows IMU sensor #%d" % int(index))
+    return h
+
+
+def read_win_sensor(handle):
+    lib = _load_bridge()
+    gx, gy, gz = ctypes.c_float(0.0), ctypes.c_float(0.0), ctypes.c_float(0.0)
+    ax, ay, az = ctypes.c_float(0.0), ctypes.c_float(0.0), ctypes.c_float(0.0)
+    has_acc = ctypes.c_int(0)
+    rc = lib.hm_win_sensor_read(
+        int(handle),
+        ctypes.byref(gx), ctypes.byref(gy), ctypes.byref(gz),
+        ctypes.byref(ax), ctypes.byref(ay), ctypes.byref(az),
+        ctypes.byref(has_acc),
+    )
+    if rc == 1:
+        gyro = (gx.value, gy.value, gz.value)
+        accel = (ax.value, ay.value, az.value) if has_acc.value else None
+        return rc, gyro, accel
+    return rc, None, None
+
+
+def close_win_sensor(handle):
+    try:
+        if handle >= 0:
+            _load_bridge().hm_win_sensor_close(int(handle))
+    except Exception:
+        pass
 
 
 def last_error():

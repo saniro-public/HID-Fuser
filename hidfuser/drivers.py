@@ -134,7 +134,7 @@ def _is_virtual_marker(text):
         or "\\HM_" in up
         or "HID\\HIDCLASS\\" in up
         or "VIGEM" in up
-        or "IG_" in up
+        or "NEFARIUS" in up
     )
 
 

@@ -21,21 +21,27 @@ EXTRA_ROUTE_CHOICES = [
 
 
 def probe_devices():
-    """Return (pads_dict, gyros_dict) mapping display label -> device spec dict.
-    Only controllers with buttons/sticks appear in pads_dict;
-    only controllers with a gyro sensor (or non-keyboard/mouse raw HID sensors) appear in gyros_dict.
+    """Return (pads_dict, gyros_dict, extras_dict) mapping display label -> device spec dict.
+    - pads_dict: SDL gamepads/joysticks (including XInput devices like G7 Pro & ROG Xbox Ally X).
+    - gyros_dict: SDL gyros, Windows built-in IMU sensors, GameSir/Flydigi XInput companions, and raw HID gyros.
+    - extras_dict: None + XInput companion HIDs (GameSir/ASUS ROG Ally/Flydigi) + raw HIDs + 3rd SDL controllers.
     """
     pads = OrderedDict()
     gyros = OrderedDict()
-    sdl_devs = sources.list_devices(include_virtual=False)
-    sdl_vid_pids = set()
+    extras = OrderedDict()
+    extras["(None — use pad's own extra buttons)"] = {
+        "kind": "none",
+        "name": "None",
+        "vid": 0,
+        "pid": 0,
+        "path": "",
+    }
 
+    sdl_devs = sources.list_devices(include_virtual=False)
     for d in sdl_devs:
         if not d["is_gamepad"] and sources._is_noise_joystick(d):
             continue
         vid, pid = d["vid"], d["pid"]
-        if vid or pid:
-            sdl_vid_pids.add((vid, pid))
 
         caps = ["sticks+buttons"]
         if d["has_paddles"]:
@@ -47,11 +53,11 @@ def probe_devices():
 
         id_tag = " (%04X:%04X)" % (vid, pid) if (vid or pid) else ""
         label = "%s%s  [%s]" % (d["name"], id_tag, ", ".join(caps))
-        # Ensure unique label if two identical controllers are plugged in
         if label in pads:
             label = "%s #%d" % (label, d["jid"])
 
         entry = {
+            "kind": "sdl",
             "match": d["name"],
             "name": d["name"],
             "vid": vid,
@@ -63,43 +69,93 @@ def probe_devices():
         if d["has_gyro"]:
             gyros[label] = dict(entry)
 
-    # Also list raw HID devices that are not SDL gamepads and not keyboards/mice/virtuals
-    # (for example, a DIY nRF52840 board streaming raw IMU reports over custom HID).
-    try:
-        import hid
-        virt_tokens = drivers.virtual_path_tokens()
-        seen_raw = set()
-        for hd in hid.enumerate():
-            vid = hd.get("vendor_id") or 0
-            pid = hd.get("product_id") or 0
-            if not (vid or pid) or (vid, pid) in sdl_vid_pids or (vid, pid) in seen_raw:
-                continue
-            up = hd.get("usage_page") or 0
-            us = hd.get("usage") or 0
-            # Exclude Mice (0x01:0x02), Keyboards (0x01:0x06), System Control (0x01:0x80), Consumer audio/media (0x0C)
-            if (up == 0x01 and us in (0x02, 0x06, 0x80)) or up in (0x0C, 0x0D):
-                continue
-            p_raw = hd.get("path")
-            p_str = p_raw.decode(errors="replace") if isinstance(p_raw, (bytes, bytearray)) else str(p_raw or "")
-            ser = (hd.get("serial_number") or "").upper()
-            if ser.startswith("HM-CTL-") or "hidmaestro" in p_str.lower():
-                continue
-            if any(t and t in p_str.lower() for t in virt_tokens):
-                continue
+        ex_label = "%s%s  [3rd HID controller buttons]" % (d["name"], id_tag)
+        if ex_label in extras:
+            ex_label = "%s #%d" % (ex_label, d["jid"])
+        extras[ex_label] = dict(entry)
 
-            seen_raw.add((vid, pid))
-            nm = (hd.get("product_string") or "").strip() or ("HID %04X:%04X" % (vid, pid))
-            label = "%s (%04X:%04X)  [raw HID gyro]" % (nm, vid, pid)
-            gyros[label] = {
-                "name": nm,
-                "vid": vid,
-                "pid": pid,
-                "raw": {"vid": hex(vid), "pid": hex(pid), "name": nm},
-            }
-    except Exception:
-        pass
+    # Windows built-in IMU sensors (e.g. ROG Xbox Ally X, ROG Ally / Ally X, Legion Go, etc.)
+    ally_present = sources.is_asus_ally_present()
+    for s in outputs.list_win_sensors():
+        idx = int(s.get("index", 0))
+        sname = s.get("name") or ("Windows IMU #%d" % idx)
+        if ally_present:
+            lbl = "Windows IMU (ROG Ally / Handheld): %s  [XInput IMU gyro + accel]" % sname
+        else:
+            lbl = "Windows IMU: %s  [system gyro + accel]" % sname
+        if lbl in gyros:
+            lbl = "%s #%d" % (lbl, idx)
+        gyros[lbl] = {
+            "kind": "win_sensor",
+            "name": sname,
+            "match": sname,
+            "vid": 0,
+            "pid": 0,
+            "path": "",
+            "sensor_index": idx,
+            "ally_matrix": ally_present,
+            "has_gyro": True,
+        }
 
-    return pads, gyros
+    # Companion & raw HID interfaces (does NOT skip VID:PIDs already opened by SDL/XInput!)
+    for c in sources.enumerate_companion_hids():
+        kind = c["kind"]
+        nm, vid, pid = c["name"], c["vid"], c["pid"]
+        up, us = c["usage_page"], c["usage"]
+        id_tag = "(%04X:%04X)" % (vid, pid)
+        base = {
+            "kind": kind,
+            "name": nm,
+            "match": nm,
+            "vid": vid,
+            "pid": pid,
+            "path": c["path"],
+            "usage_page": up,
+            "usage": us,
+        }
+
+        if kind == "gamesir_hid":
+            glbl = "GameSir IMU: %s %s  [XInput companion gyro]" % (nm, id_tag)
+            if glbl in gyros:
+                glbl = "%s (0x%04X)" % (glbl, up)
+            gyros[glbl] = dict(base, has_gyro=True)
+
+            elbl = "GameSir Extra Buttons: %s %s  [L4/R4/L5/R5/Share]" % (nm, id_tag)
+            if elbl in extras:
+                elbl = "%s (0x%04X)" % (elbl, up)
+            extras[elbl] = dict(base)
+        elif kind == "flydigi_hid":
+            glbl = "Flydigi IMU: %s %s  [XInput companion gyro]" % (nm, id_tag)
+            if glbl in gyros:
+                glbl = "%s (0x%04X)" % (glbl, up)
+            gyros[glbl] = dict(base, has_gyro=True)
+
+            elbl = "Flydigi Extra Buttons: %s %s  [M1-M4/C/Z/LM/RM]" % (nm, id_tag)
+            if elbl in extras:
+                elbl = "%s (0x%04X)" % (elbl, up)
+            extras[elbl] = dict(base)
+        elif kind == "asus_ally":
+            # Ally's IMU comes from Windows Sensor API above; its 0x5A HID exposes M1/M2/CC/AC.
+            elbl = "ASUS ROG Ally / Xbox Ally X Extra Buttons %s  [M1/M2/CC/AC]" % id_tag
+            if elbl in extras:
+                elbl = "%s (0x%04X)" % (elbl, up)
+            extras[elbl] = dict(base)
+        else:
+            glbl = "%s %s  [raw HID gyro]" % (nm, id_tag)
+            if glbl in gyros:
+                glbl = "%s (0x%04X:%04X)" % (glbl, up, us)
+            gyros[glbl] = dict(
+                base,
+                has_gyro=True,
+                raw={"vid": hex(vid), "pid": hex(pid), "name": nm, "path": c["path"], "usage_page": up, "usage": us},
+            )
+
+            elbl = "%s (%04X:%04X, page 0x%04X)  [Raw HID extra btns]" % (nm, vid, pid, up)
+            if elbl in extras:
+                elbl = "%s (0x%04X)" % (elbl, us)
+            extras[elbl] = dict(base)
+
+    return pads, gyros, extras
 
 
 def run_gui(cfg, cfg_path):
@@ -113,6 +169,7 @@ def run_gui(cfg, cfg_path):
         "thread": None,
         "pads": OrderedDict(),
         "gyros": OrderedDict(),
+        "extras": OrderedDict(),
         "out_label_to_key": OrderedDict(),
         "out_key_to_label": {},
         "custom_profiles": {},  # 'profile:<id>' -> display label
@@ -120,10 +177,12 @@ def run_gui(cfg, cfg_path):
 
     pad_v = tk.StringVar()
     gyro_v = tk.StringVar()
+    extra_v = tk.StringVar()
     out_v = tk.StringVar()
 
     # Raw HID gyro options (shown only when a [raw HID gyro] source is selected)
     gcfg = cfg.get("gyro", {})
+    ecfg_init = cfg.get("extra", {}) or {}
     raw_init = gcfg.get("raw_hid") or {}
     off_v = tk.StringVar(value=str(raw_init.get("offset", 1)))
     units_v = tk.StringVar(value=str(raw_init.get("units_to_rads", 0.0010642)))
@@ -177,9 +236,110 @@ def run_gui(cfg, cfg_path):
     ttk.Label(raw_frame, text="rad/s per LSB:").pack(side="left")
     ttk.Entry(raw_frame, textvariable=units_v, width=11).pack(side="left", padx=4)
 
-    ttk.Label(dev_box, text="Fused output as:").grid(row=3, column=0, sticky="w", pady=4, padx=(0, 8))
+    ttk.Label(dev_box, text="Extra buttons (optional, XInput / 3rd HID):").grid(row=3, column=0, sticky="w", pady=4, padx=(0, 8))
+    extra_cb = ttk.Combobox(dev_box, textvariable=extra_v, width=50, state="readonly")
+    extra_cb.grid(row=3, column=1, sticky="ew", pady=4)
+
+    def open_learn_buttons_dialog():
+        e_entry = st["extras"].get(extra_v.get())
+        if not e_entry or e_entry.get("kind") != "raw_hid":
+            status_v.set("Select a [Raw HID extra btns] device first to learn button bits.")
+            return
+        if st["fuser"] is not None:
+            status_v.set("Stop fusing first before learning buttons.")
+            return
+
+        win = tk.Toplevel(root)
+        win.title("Learn Raw HID Extra Buttons — %s" % e_entry["name"])
+        win.geometry("490x320")
+        win.transient(root)
+
+        cur_bindings = dict((cfg.get("extra") or {}).get("bindings") or {})
+        hb_v = tk.StringVar(value=(cfg.get("extra") or {}).get("heartbeat_hex", ""))
+        info_v = tk.StringVar(value="Click Learn next to a button, keep idle for 0.5s, then hold the button.")
+
+        top = ttk.Frame(win, padding=8)
+        top.pack(fill="x")
+        ttk.Label(top, text="Optional heartbeat hex (e.g. 0f f2):").pack(side="left")
+        ttk.Entry(top, textvariable=hb_v, width=22).pack(side="left", padx=6)
+
+        ttk.Label(win, textvariable=info_v, wraplength=460, padding=(8, 0, 8, 6)).pack(anchor="w")
+
+        grid = ttk.Frame(win, padding=8)
+        grid.pack(fill="both", expand=True)
+
+        btn_labels = [
+            ("rp1", "Right Back (M1/RB)"),
+            ("lp1", "Left Back (M2/LB)"),
+            ("rp2", "Right Fn / M3"),
+            ("lp2", "Left Fn / M4"),
+            ("c",   "Extra C"),
+            ("z",   "Extra Z"),
+        ]
+        row_vars = {}
+
+        def fmt_binding(b):
+            if not b:
+                return "(not learned)"
+            return "RID 0x%02X off %d mask 0x%02X (%s)" % (
+                b.get("rid", 0), b.get("offset", 0), b.get("mask", 0),
+                "high" if b.get("active_high", True) else "low",
+            )
+
+        def start_learn(key, title):
+            info_v.set("Sampling baseline for '%s' — do NOT press any buttons yet..." % title)
+            spec = dict(e_entry, heartbeat_hex=hb_v.get().strip())
+
+            def worker():
+                try:
+                    found = sources.learn_hid_button_bit(
+                        spec,
+                        on_stage=lambda stg: win.after(
+                            0,
+                            lambda: info_v.set(
+                                "NOW PRESS & HOLD '%s'..." % title if stg == "hold"
+                                else "Sampling baseline for '%s' — keep buttons released..." % title
+                            ),
+                        ),
+                    )
+                except Exception as exc:
+                    win.after(0, lambda err=str(exc): info_v.set("Error: %s" % err))
+                    return
+                if found is None:
+                    win.after(0, lambda: info_v.set("No button bit change detected for '%s'. Try holding longer or add heartbeat hex." % title))
+                else:
+                    cur_bindings[key] = found
+                    win.after(0, lambda: (row_vars[key].set(fmt_binding(found)), info_v.set("Learned '%s': %s" % (title, fmt_binding(found)))))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        for r, (k, title) in enumerate(btn_labels):
+            ttk.Label(grid, text=title).grid(row=r, column=0, sticky="w", pady=3, padx=(0, 8))
+            sv = tk.StringVar(value=fmt_binding(cur_bindings.get(k)))
+            row_vars[k] = sv
+            ttk.Label(grid, textvariable=sv, width=32, font=("Consolas", 8)).grid(row=r, column=1, sticky="w", pady=3)
+            ttk.Button(grid, text="Learn", command=lambda kk=k, tt=title: start_learn(kk, tt)).grid(row=r, column=2, padx=4, pady=2)
+            ttk.Button(
+                grid, text="Clear",
+                command=lambda kk=k: (cur_bindings.pop(kk, None), row_vars[kk].set("(not learned)")),
+            ).grid(row=r, column=3, padx=2, pady=2)
+
+        def save_and_close():
+            cfg.setdefault("extra", {})
+            cfg["extra"]["bindings"] = cur_bindings
+            cfg["extra"]["heartbeat_hex"] = hb_v.get().strip()
+            config.save(cfg, cfg_path)
+            status_v.set("Saved %d learned raw HID button binding(s)." % len(cur_bindings))
+            win.destroy()
+
+        ttk.Button(win, text="Save Bindings & Close", command=save_and_close).pack(pady=(0, 10))
+
+    learn_btn = ttk.Button(dev_box, text="Learn Buttons...", command=open_learn_buttons_dialog, state="disabled")
+    learn_btn.grid(row=3, column=2, sticky="e", padx=(6, 0), pady=4)
+
+    ttk.Label(dev_box, text="Fused output as:").grid(row=4, column=0, sticky="w", pady=4, padx=(0, 8))
     out_cb = ttk.Combobox(dev_box, textvariable=out_v, width=50, state="readonly")
-    out_cb.grid(row=3, column=1, sticky="ew", pady=4)
+    out_cb.grid(row=4, column=1, sticky="ew", pady=4)
 
     def browse_all_profiles():
         try:
@@ -240,7 +400,7 @@ def run_gui(cfg, cfg_path):
         q_entry.focus_set()
 
     ttk.Button(dev_box, text="More HIDs (344)...", command=browse_all_profiles).grid(
-        row=3, column=2, sticky="e", padx=(6, 0), pady=4
+        row=4, column=2, sticky="e", padx=(6, 0), pady=4
     )
 
     # ── 2. Gyro & Extra / Back Button Options ──
@@ -313,6 +473,13 @@ def run_gui(cfg, cfg_path):
         else:
             raw_frame.grid_remove()
 
+    def update_extra_ui(*_):
+        ex = st["extras"].get(extra_v.get())
+        if ex and ex.get("kind") == "raw_hid":
+            learn_btn.config(state="normal")
+        else:
+            learn_btn.config(state="disabled")
+
     def rebuild_output_dropdown(select_key=None):
         prev_key = select_key or st["out_label_to_key"].get(out_v.get()) or outputs.normalize_output_key(cfg.get("output"))
         l2k = OrderedDict()
@@ -355,18 +522,21 @@ def run_gui(cfg, cfg_path):
 
     def on_input_selection_changed(*_):
         update_raw_visibility()
+        update_extra_ui()
         rebuild_output_dropdown()
 
     pad_cb.bind("<<ComboboxSelected>>", on_input_selection_changed)
     gyro_cb.bind("<<ComboboxSelected>>", on_input_selection_changed)
+    extra_cb.bind("<<ComboboxSelected>>", update_extra_ui)
 
     def refresh():
         if st["fuser"] is not None:
             status_v.set("Stop fusing first before refreshing devices.")
             return
-        st["pads"], st["gyros"] = probe_devices()
+        st["pads"], st["gyros"], st["extras"] = probe_devices()
         pad_cb["values"] = list(st["pads"].keys())
         gyro_cb["values"] = list(st["gyros"].keys())
+        extra_cb["values"] = list(st["extras"].keys())
 
         # Match previously configured pad
         if pad_v.get() not in st["pads"]:
@@ -382,11 +552,13 @@ def run_gui(cfg, cfg_path):
 
         # Match previously configured gyro (prefer a different device from pad if multiple exist)
         if gyro_v.get() not in st["gyros"]:
+            want_kind = (cfg["gyro"].get("kind") or "auto").lower()
             want_gyro = (cfg["gyro"].get("match") or "").lower()
             want_vp = (cfg["gyro"].get("vid") or 0, cfg["gyro"].get("pid") or 0)
             pick = next(
                 (k for k, d in st["gyros"].items()
-                 if (want_vp != (0, 0) and (d["vid"], d["pid"]) == want_vp)
+                 if (want_kind == "win_sensor" and d.get("kind") == "win_sensor" and d.get("sensor_index") == cfg["gyro"].get("sensor_index", 0))
+                 or (want_vp != (0, 0) and (d["vid"], d["pid"]) == want_vp)
                  or (want_gyro and want_gyro in d["name"].lower())),
                 None,
             )
@@ -394,12 +566,39 @@ def run_gui(cfg, cfg_path):
                 pick = next((k for k in st["gyros"] if k != pad_v.get()), next(iter(st["gyros"].keys()), ""))
             gyro_v.set(pick)
 
+        # Match previously configured extra-button source (default None)
+        if extra_v.get() not in st["extras"]:
+            ec = cfg.get("extra") or {}
+            want_ekind = (ec.get("kind") or "none").lower()
+            want_epath = (ec.get("path") or "").lower()
+            want_evp = (ec.get("vid") or 0, ec.get("pid") or 0)
+            pick = None
+            if want_ekind and want_ekind != "none":
+                pick = next(
+                    (k for k, d in st["extras"].items()
+                     if d.get("kind") == want_ekind and (
+                         (want_epath and (d.get("path") or "").lower() == want_epath)
+                         or (want_evp != (0, 0) and (d["vid"], d["pid"]) == want_evp)
+                     )),
+                    None,
+                )
+            extra_v.set(pick or next(iter(st["extras"].keys()), ""))
+
         update_raw_visibility()
+        update_extra_ui()
         rebuild_output_dropdown()
-        status_v.set(
-            "Detected %d controller(s) and %d gyro-capable device(s)."
-            % (len(st["pads"]), len(st["gyros"]))
+        n_extra = max(0, len(st["extras"]) - 1)
+        msg = "Detected %d controller(s), %d gyro source(s), %d extra-button source(s)." % (
+            len(st["pads"]), len(st["gyros"]), n_extra
         )
+        has_g7_gip = any(
+            d.get("vid") == sources.GAMESIR_VID and d.get("pid") in sources.GAMESIR_GIP_PIDS
+            for d in st["pads"].values()
+        )
+        has_gs_companion = any(d.get("kind") == "gamesir_hid" for d in st["gyros"].values())
+        if has_g7_gip and not has_gs_companion:
+            msg += "  Tip: For GameSir G7 Pro gyro/extras, hold Share+Menu ~4s (or Logo+A) to expose its HID mode."
+        status_v.set(msg)
 
     def on_live_state(s):
         pressed = [k.upper() for k, val in s.buttons.items() if val]
@@ -419,6 +618,7 @@ def run_gui(cfg, cfg_path):
             status_v.set("No Pad controller selected. Plug in a controller and click Refresh.")
             return
         g_entry = st["gyros"].get(gyro_v.get())
+        e_entry = st["extras"].get(extra_v.get())
 
         cfg["pad"] = {
             "match": p_entry["name"],
@@ -444,17 +644,54 @@ def run_gui(cfg, cfg_path):
             except ValueError as e:
                 status_v.set("Invalid raw HID offset/scale: %s" % e)
                 return
+            cfg["gyro"]["kind"] = "raw_hid"
             cfg["gyro"]["raw_hid"] = raw_spec
             cfg["gyro"]["match"] = g_entry["name"]
             cfg["gyro"]["vid"] = g_entry["vid"]
             cfg["gyro"]["pid"] = g_entry["pid"]
+            cfg["gyro"]["path"] = g_entry.get("path", "")
+            cfg["gyro"]["usage_page"] = g_entry.get("usage_page", 0)
+            cfg["gyro"]["usage"] = g_entry.get("usage", 0)
         else:
             cfg["gyro"]["raw_hid"] = None
             if g_entry:
+                cfg["gyro"]["kind"] = g_entry.get("kind", "sdl")
                 cfg["gyro"]["match"] = g_entry["name"]
                 cfg["gyro"]["vid"] = g_entry["vid"]
                 cfg["gyro"]["pid"] = g_entry["pid"]
                 cfg["gyro"]["path"] = g_entry.get("path", "")
+                cfg["gyro"]["usage_page"] = g_entry.get("usage_page", 0)
+                cfg["gyro"]["usage"] = g_entry.get("usage", 0)
+                cfg["gyro"]["sensor_index"] = int(g_entry.get("sensor_index", 0))
+                cfg["gyro"]["ally_matrix"] = bool(g_entry.get("ally_matrix", False))
+
+        prev_extra = cfg.get("extra") or {}
+        if e_entry and e_entry.get("kind", "none") != "none":
+            cfg["extra"] = {
+                "kind": e_entry.get("kind", "none"),
+                "match": e_entry.get("name", ""),
+                "vid": e_entry.get("vid", 0),
+                "pid": e_entry.get("pid", 0),
+                "path": e_entry.get("path", ""),
+                "usage_page": e_entry.get("usage_page", 0),
+                "usage": e_entry.get("usage", 0),
+                "remap_ally_m1m2": bool(prev_extra.get("remap_ally_m1m2", True)),
+                "bindings": dict(prev_extra.get("bindings") or {}),
+                "heartbeat_hex": prev_extra.get("heartbeat_hex", ""),
+            }
+        else:
+            cfg["extra"] = {
+                "kind": "none",
+                "match": "",
+                "vid": 0,
+                "pid": 0,
+                "path": "",
+                "usage_page": 0,
+                "usage": 0,
+                "remap_ally_m1m2": bool(prev_extra.get("remap_ally_m1m2", True)),
+                "bindings": dict(prev_extra.get("bindings") or {}),
+                "heartbeat_hex": prev_extra.get("heartbeat_hex", ""),
+            }
 
         out_key = st["out_label_to_key"].get(out_v.get(), "dualsense-edge")
         cfg["output"] = out_key
