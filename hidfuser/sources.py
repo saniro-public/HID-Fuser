@@ -937,6 +937,7 @@ class GameSirGipSource:
         self.extras = {}
         self.triggers = (0.0, 0.0)
         self.packets = 0
+        self._last_poll_ns = 0
 
     @staticmethod
     def parse_gip_payload(payload):
@@ -1001,6 +1002,10 @@ class GameSirGipSource:
         from . import outputs
         if not self._connected or self.handle < 0:
             return
+        now_ns = time.perf_counter_ns()
+        if now_ns - self._last_poll_ns < 250_000:
+            return
+        self._last_poll_ns = now_ns
         rc, g, a, ex, trig, pkts = outputs.read_gip(self.handle)
         if rc < 0:
             self._connected = False

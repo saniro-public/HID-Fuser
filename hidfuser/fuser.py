@@ -451,7 +451,7 @@ class Fuser:
                 % (self.pad.name, self.gyro.name, extra_txt, self.out.display_name, self.hid_status)
             )
 
-            rate = max(60, min(1000, int(self.cfg.get("rate_hz", 500))))
+            rate = max(60, min(1000, int(self.cfg.get("rate_hz", 1000))))
             period = 1.0 / rate
             dz = float(self.cfg.get("deadzone", 0.0))
             rumble_on = bool(self.cfg.get("rumble_passthrough", True))
@@ -469,10 +469,13 @@ class Fuser:
 
             while not self.stop_evt.is_set():
                 t0 = time.perf_counter()
-                sources.pump()
+                if not self._gip_owns_pad:
+                    sources.pump()
 
                 if t0 - last_conn >= 0.25:
                     last_conn = t0
+                    if self._gip_owns_pad:
+                        sources.pump()
                     self._try_reconnect_inputs(s)
 
                 gip_read_ok = False
@@ -504,7 +507,8 @@ class Fuser:
                         s.accel = ac
 
                 # Merge analog trigger fallback from Xbox GIP telemetry (never lowers working SDL triggers)
-                for src_obj in (self.gyro, self.extra):
+                trig_sources = (self.gyro,) if self.extra is self.gyro else (self.gyro, self.extra)
+                for src_obj in trig_sources:
                     if src_obj is not None and hasattr(src_obj, "read_triggers"):
                         try:
                             glt, grt = src_obj.read_triggers()

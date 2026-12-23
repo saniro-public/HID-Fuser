@@ -1529,55 +1529,6 @@ public static unsafe class XboxGip
 
     // ── Client worker (persistent auto-reconnecting pipe broker or direct fallback) ──
 
-    private static bool ReadPipeExact(IntPtr pipe, IntPtr readEv, byte* dst, uint total, GipSlot slot, long stallAtMs)
-    {
-        uint got = 0;
-        long lastProgress = Environment.TickCount64;
-        while (got < total && !slot.StopRequested)
-        {
-            ResetEvent(readEv);
-            NativeOverlapped op = new() { hEvent = readEv };
-            uint n = 0;
-            int ok = ReadFile(pipe, dst + got, total - got, out n, &op);
-            if (ok != 0)
-            {
-                if (n == 0) return false;
-                got += n;
-                lastProgress = Environment.TickCount64;
-                continue;
-            }
-            uint err = (uint)Marshal.GetLastWin32Error();
-            if (err != ERROR_IO_PENDING)
-                return false;
-
-            while (!slot.StopRequested)
-            {
-                uint w = WaitForSingleObject(readEv, 250);
-                if (w == WAIT_OBJECT_0)
-                {
-                    if (GetOverlappedResult(pipe, &op, out n, 0) == 0 || n == 0)
-                        return false;
-                    got += n;
-                    lastProgress = Environment.TickCount64;
-                    break;
-                }
-                if (w != WAIT_TIMEOUT)
-                {
-                    CancelIoEx(pipe, &op);
-                    GetOverlappedResult(pipe, &op, out _, 1);
-                    return false;
-                }
-                if (Environment.TickCount64 - lastProgress >= stallAtMs)
-                {
-                    CancelIoEx(pipe, &op);
-                    GetOverlappedResult(pipe, &op, out _, 1);
-                    return false;
-                }
-            }
-        }
-        return got == total && !slot.StopRequested;
-    }
-
     private static bool HasXInput1000HzGameSir()
     {
         foreach (var d in EnumerateAllGameSirDevices())
@@ -1590,7 +1541,7 @@ public static unsafe class XboxGip
 
     private static void RunClientWorker(GipSlot slot, string exePath)
     {
-        byte* buf = stackalloc byte[64];
+        byte* buf = stackalloc byte[4096];
         int attempt = 0;
         try
         {
@@ -1627,24 +1578,76 @@ public static unsafe class XboxGip
                             lock (slot.Sync)
                                 slot.Status = "XboxGIP_Admin (SYSTEM) — waiting for telemetry...";
                             bool gotAnyInRun = false;
+                            uint carry = 0;
+                            long lastProgress = Environment.TickCount64;
                             while (!slot.StopRequested)
                             {
                                 long stallMs = gotAnyInRun ? 4000 : 6000;
-                                if (!ReadPipeExact(pipe, readEv, buf, 64, slot, stallMs))
-                                    break;
-                                if (buf[0] == 0xE0 && buf[1] == 0x01 && buf[4] == 0xE0)
+                                ResetEvent(readEv);
+                                NativeOverlapped op = new() { hEvent = readEv };
+                                uint n = 0;
+                                int ok = ReadFile(pipe, buf + carry, 4096 - carry, out n, &op);
+                                if (ok == 0)
                                 {
-                                    gotAnyInRun = true;
-                                    DecodeTelemetry(slot, buf + 4);
+                                    uint err = (uint)Marshal.GetLastWin32Error();
+                                    if (err != ERROR_IO_PENDING)
+                                        break;
+                                    bool ready = false;
+                                    while (!slot.StopRequested)
+                                    {
+                                        uint w = WaitForSingleObject(readEv, 250);
+                                        if (w == WAIT_OBJECT_0)
+                                        {
+                                            if (GetOverlappedResult(pipe, &op, out n, 0) == 0 || n == 0)
+                                                break;
+                                            ready = true;
+                                            break;
+                                        }
+                                        if (w != WAIT_TIMEOUT || Environment.TickCount64 - lastProgress >= stallMs)
+                                        {
+                                            CancelIoEx(pipe, &op);
+                                            GetOverlappedResult(pipe, &op, out _, 1);
+                                            break;
+                                        }
+                                    }
+                                    if (!ready)
+                                        break;
+                                }
+                                else if (n == 0)
+                                {
+                                    break;
+                                }
+
+                                lastProgress = Environment.TickCount64;
+                                uint total = carry + n;
+                                uint off = 0;
+                                bool updated = false;
+                                while (off + 64 <= total)
+                                {
+                                    byte* f = buf + off;
+                                    if (f[0] == 0xE0 && f[1] == 0x01 && f[4] == 0xE0)
+                                    {
+                                        gotAnyInRun = true;
+                                        DecodeTelemetry(slot, f + 4);
+                                        updated = true;
+                                    }
+                                    else if (f[0] == 0x20 && f[1] >= 14 && f[1] <= 32)
+                                    {
+                                        gotAnyInRun = true;
+                                        DecodePad20(slot, f + 4, f[1]);
+                                        updated = true;
+                                    }
+                                    off += 64;
+                                }
+                                if (updated)
+                                {
                                     lock (slot.Sync)
                                         slot.Status = $"XboxGIP_Admin (SYSTEM), {slot.Packets} gyro / {slot.PadPackets} pad pkts";
                                 }
-                                else if (buf[0] == 0x20 && buf[1] >= 14 && buf[1] <= 32)
+                                carry = total - off;
+                                if (carry > 0 && off > 0)
                                 {
-                                    gotAnyInRun = true;
-                                    DecodePad20(slot, buf + 4, buf[1]);
-                                    lock (slot.Sync)
-                                        slot.Status = $"XboxGIP_Admin (SYSTEM), {slot.Packets} gyro / {slot.PadPackets} pad pkts";
+                                    Buffer.MemoryCopy(buf + off, buf, 4096, carry);
                                 }
                             }
                         }
