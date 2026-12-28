@@ -151,6 +151,8 @@ def main():
         assert abs(xs.lt - (128 / 255.0)) < 1e-5 and abs(xs.rt - 1.0) < 1e-5
         sources.pump_fast()
         sources.flush_events()
+        assert sources.SDL_EVENT_GAMEPAD_SENSOR_UPDATE == 0x659
+        assert sources.SDL_EVENT_SENSOR_UPDATE == 0x1200
         assert outputs.resolve_output_vid_pid("dualsense-edge") == (0x054C, 0x0DF2)
         assert outputs.resolve_output_vid_pid("native_pad") == (0, 0)
         sources.set_hidapi_ignore_devices([(0x054C, 0x0DF2)])

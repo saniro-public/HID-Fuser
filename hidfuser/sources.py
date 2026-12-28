@@ -24,6 +24,9 @@ SDL_AXIS_RIGHTY        = 3
 SDL_AXIS_LEFT_TRIGGER  = 4
 SDL_AXIS_RIGHT_TRIGGER = 5
 
+SDL_EVENT_GAMEPAD_SENSOR_UPDATE = 0x659
+SDL_EVENT_SENSOR_UPDATE         = 0x1200
+
 # SDL3 SDL_GamepadButton enum -> normalized State button key
 _BTN_MAP = {
     0:  "a",         # SOUTH
@@ -99,6 +102,8 @@ def _load_sdl3():
     lib.SDL_UpdateGamepads.restype = None
     lib.SDL_FlushEvents.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
     lib.SDL_FlushEvents.restype = None
+    lib.SDL_SetEventEnabled.argtypes = [ctypes.c_uint32, ctypes.c_bool]
+    lib.SDL_SetEventEnabled.restype = None
 
     lib.SDL_GetGamepads.argtypes = [ctypes.POINTER(ctypes.c_int)]
     lib.SDL_GetGamepads.restype = ctypes.c_void_p
@@ -207,6 +212,8 @@ def init(force_reinit=False):
     if not lib.SDL_Init(SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK | SDL_INIT_SENSOR | SDL_INIT_EVENTS):
         err = lib.SDL_GetError()
         raise RuntimeError("SDL3 init failed: %s" % (err.decode(errors="replace") if err else "unknown"))
+    lib.SDL_SetEventEnabled(SDL_EVENT_GAMEPAD_SENSOR_UPDATE, False)
+    lib.SDL_SetEventEnabled(SDL_EVENT_SENSOR_UPDATE, False)
     _initialized = True
     lib.SDL_PumpEvents()
     lib.SDL_UpdateGamepads()
@@ -431,11 +438,12 @@ class SdlPad:
 
     def send_rumble(self, low16, high16, lt16=0, rt16=0):
         try:
-            self.lib.SDL_RumbleGamepad(self.gc, int(low16) & 0xFFFF, int(high16) & 0xFFFF, 200)
+            ok = bool(self.lib.SDL_RumbleGamepad(self.gc, int(low16) & 0xFFFF, int(high16) & 0xFFFF, 0))
             if lt16 or rt16:
-                self.lib.SDL_RumbleGamepadTriggers(self.gc, int(lt16) & 0xFFFF, int(rt16) & 0xFFFF, 200)
+                self.lib.SDL_RumbleGamepadTriggers(self.gc, int(lt16) & 0xFFFF, int(rt16) & 0xFFFF, 0)
+            return ok
         except Exception:
-            pass
+            return False
 
     def is_connected(self):
         return bool(self.gc and self.lib.SDL_GamepadConnected(self.gc))
@@ -511,9 +519,9 @@ class SdlJoystickPad:
 
     def send_rumble(self, low16, high16, lt16=0, rt16=0):
         try:
-            self.lib.SDL_RumbleJoystick(self.js, int(low16) & 0xFFFF, int(high16) & 0xFFFF, 200)
+            return bool(self.lib.SDL_RumbleJoystick(self.js, int(low16) & 0xFFFF, int(high16) & 0xFFFF, 0))
         except Exception:
-            pass
+            return False
 
     def is_connected(self):
         return bool(self.js and self.lib.SDL_JoystickConnected(self.js))
@@ -691,13 +699,13 @@ class XInputPad:
 
     def send_rumble(self, low16, high16, lt16=0, rt16=0):
         if self._set_state is None:
-            return
+            return False
         try:
             self._vib.wLeftMotorSpeed = int(low16) & 0xFFFF
             self._vib.wRightMotorSpeed = int(high16) & 0xFFFF
-            self._set_state(self.slot, ctypes.byref(self._vib))
+            return self._set_state(self.slot, ctypes.byref(self._vib)) == 0
         except Exception:
-            pass
+            return False
 
     def is_connected(self):
         return bool(self._connected)

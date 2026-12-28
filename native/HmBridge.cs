@@ -353,11 +353,41 @@ public static unsafe class Exports
         (string.Equals(id, "dualsense-edge", StringComparison.OrdinalIgnoreCase) ||
          string.Equals(id, "dualsense", StringComparison.OrdinalIgnoreCase)) ? MODE_SONY : MODE_STANDARD;
 
+    // Rebuild Sony profiles without catalog `stream` so HIDMaestro does not spawn HMIdleFrames,
+    // which would repeat raw SubmitSony frames verbatim with duplicate SensorTimestamp ticks.
+    private static HMProfile BuildSonyDirectProfile(HMProfile src)
+    {
+        bool isEdge = string.Equals(src.Id, "dualsense-edge", StringComparison.OrdinalIgnoreCase);
+        var b = new HMProfileBuilder()
+            .Id(src.Id)
+            .Name(src.Name)
+            .Vendor(src.Vendor)
+            .Vid(src.VendorId)
+            .Pid(src.ProductId)
+            .ProductString(src.ProductString)
+            .ManufacturerString(src.ManufacturerString)
+            .Type(src.Type)
+            .Connection(src.Connection)
+            .InputReportSize(src.InputReportSize > 0 ? src.InputReportSize : 64)
+            .DeviceModelFrom(isEdge ? "sony-dualsense-edge" : "sony-dualsense");
+        if (!string.IsNullOrEmpty(src.DescriptorHex))
+            b.DescriptorHex(src.DescriptorHex);
+        if (src.ButtonMap != null)
+            b.ButtonMap(src.ButtonMap);
+        if (src.AxisMap != null)
+            b.AxisMap(src.AxisMap);
+        return b.Build();
+    }
+
     private static int RegisterSlot(HMProfile profile, int mode, byte flydigiDeviceId = 130)
     {
         if (s_slots.Count == 0)
         {
             try { HMContext.RemoveAllVirtualControllers(preserveInstall: true); } catch { }
+        }
+        if (mode == MODE_SONY)
+        {
+            try { profile = BuildSonyDirectProfile(profile); } catch { }
         }
         var ctrl = s_ctx!.CreateController(profile);
         var slot = new CtrlSlot

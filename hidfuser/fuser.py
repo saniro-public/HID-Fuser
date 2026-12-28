@@ -169,6 +169,8 @@ class Fuser:
     def _rumble_worker(self):
         last_sent = None
         last_t = 0.0
+        fail_streak = 0
+        unsupported_pad_id = None
         while not self.stop_evt.is_set():
             if not self._rumble_evt.wait(0.1):
                 continue
@@ -191,11 +193,31 @@ class Fuser:
                 if rum == (0, 0, 0, 0) and last_sent == (0, 0, 0, 0):
                     continue
             pad = self.pad
+            if pad is None:
+                continue
+            pid = id(pad)
+            if unsupported_pad_id is not None and pid != unsupported_pad_id:
+                unsupported_pad_id = None
+                fail_streak = 0
+            if unsupported_pad_id == pid:
+                continue
+            try:
+                ok = pad.send_rumble(*rum)
+                last_sent = rum
+                last_t = time.perf_counter()
+                if ok is False and any(rum):
+                    fail_streak += 1
+                    if fail_streak >= 3:
+                        unsupported_pad_id = pid
+                else:
+                    fail_streak = 0
+            except Exception:
+                pass
+        if last_sent is not None and any(last_sent):
+            pad = self.pad
             if pad is not None:
                 try:
-                    pad.send_rumble(*rum)
-                    last_sent = rum
-                    last_t = time.perf_counter()
+                    pad.send_rumble(0, 0, 0, 0)
                 except Exception:
                     pass
 
@@ -684,10 +706,28 @@ class Fuser:
             last_diag = time.perf_counter()
             last_conn = time.perf_counter()
             next_t = time.perf_counter()
+            prev_loop_t = next_t
+            win_max_ms = 0.0
+            stall_count = 0
+            last_stall_detail = ""
+            prev_sdl_ms = 0.0
+            prev_out_ms = 0.0
+            iter_idx = 0
 
             while not self.stop_evt.is_set():
                 t0 = time.perf_counter()
+                iter_idx += 1
+                gap_ms = (t0 - prev_loop_t) * 1000.0
+                prev_loop_t = t0
+                if iter_idx > 5:
+                    if gap_ms > win_max_ms:
+                        win_max_ms = gap_ms
+                    if gap_ms > 10.0:
+                        stall_count += 1
+                        last_stall_detail = "sdl %.1fms, out %.1fms" % (prev_sdl_ms, prev_out_ms)
+
                 needs_sdl = self._needs_sdl_pump()
+                t_sdl_0 = time.perf_counter()
                 if needs_sdl:
                     sources.pump_fast()
 
@@ -697,6 +737,7 @@ class Fuser:
                         sources.pump_fast()
                     sources.flush_events()
                     self._try_reconnect_inputs(s)
+                prev_sdl_ms = (time.perf_counter() - t_sdl_0) * 1000.0
 
                 gip_read_ok = False
                 gip_src = self._gip_pad_src
@@ -742,12 +783,17 @@ class Fuser:
 
                 self._maybe_finish_gyro_cal()
 
+                t_out_0 = time.perf_counter()
                 self.out.send(s)
+                t_out_1 = time.perf_counter()
+                prev_out_ms = (t_out_1 - t_out_0) * 1000.0
                 self._send_ts_ns.append(time.perf_counter_ns())
 
-                now = time.perf_counter()
+                now = t_out_1
                 if now - last_diag > 2.0:
                     last_diag = now
+                    cur_max_ms = win_max_ms
+                    win_max_ms = 0.0
                     if self.pad is not None and (self.gyro is not None or self._same_device):
                         try:
                             diag_msg = "%s | %s" % (self.hid_status, self.out.diagnostics())
@@ -758,6 +804,10 @@ class Fuser:
                                     st_txt = src_obj.status_text()
                                     if st_txt:
                                         diag_msg += " | " + st_txt
+                            stall_txt = " | loop max %.1fms, stalls %d" % (cur_max_ms, stall_count)
+                            if stall_count > 0 and last_stall_detail:
+                                stall_txt += " (last: %s)" % last_stall_detail
+                            diag_msg += stall_txt
                             self.log(diag_msg)
                         except Exception:
                             pass
