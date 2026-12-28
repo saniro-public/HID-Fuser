@@ -207,6 +207,11 @@ def run_gui(cfg, cfg_path):
         "cr_visible": False,
         "calibrating": False,
         "prev_gyro_kind": None,
+        "ui_after": None,
+        "latest_preview": None,
+        "latest_status": None,
+        "last_drawn_preview": None,
+        "last_drawn_status": None,
     }
 
     pad_v = tk.StringVar()
@@ -679,6 +684,36 @@ def run_gui(cfg, cfg_path):
             msg += "  Tip: Close GameSir Nexus while fusing so HID Fuser can read G7 Pro GIP gyro & L4/R4/L5/R5."
         status_v.set(msg)
 
+    def stop_ui_poll():
+        aid = st["ui_after"]
+        st["ui_after"] = None
+        if aid is not None:
+            try:
+                root.after_cancel(aid)
+            except Exception:
+                pass
+
+    def poll_ui():
+        if st["fuser"] is None:
+            st["ui_after"] = None
+            return
+        ls = st["latest_status"]
+        if ls is not None and ls != st["last_drawn_status"]:
+            st["last_drawn_status"] = ls
+            status_v.set(ls)
+        lp = st["latest_preview"]
+        if lp is not None and lp != st["last_drawn_preview"]:
+            try:
+                minimized = (root.state() == "iconic")
+            except Exception:
+                minimized = False
+            if not minimized:
+                st["last_drawn_preview"] = lp
+                live_btns_v.set(lp[0])
+                live_axes_v.set(lp[1])
+                live_gyro_v.set(lp[2])
+        st["ui_after"] = root.after(50, poll_ui)
+
     def on_live_state(s):
         pressed = [k.upper() for k, val in s.buttons.items() if val]
         btns_txt = "Buttons: " + (", ".join(pressed) if pressed else "(none)")
@@ -688,7 +723,7 @@ def run_gui(cfg, cfg_path):
         r2d = 180.0 / math.pi
         gx, gy, gz = s.gyro[0] * r2d, s.gyro[1] * r2d, s.gyro[2] * r2d
         gyro_txt = "Gyro (deg/s): Pitch %+6.1f | Yaw %+6.1f | Roll %+6.1f" % (gx, gy, gz)
-        root.after(0, lambda: (live_btns_v.set(btns_txt), live_axes_v.set(axes_txt), live_gyro_v.set(gyro_txt)))
+        st["latest_preview"] = (btns_txt, axes_txt, gyro_txt)
 
     def _sync_gyro_cfg():
         g_entry = st["gyros"].get(gyro_v.get())
@@ -786,9 +821,13 @@ def run_gui(cfg, cfg_path):
         config.save(cfg, cfg_path)
 
         status_v.set("Starting virtual output (%s)..." % out_v.get())
+        st["latest_preview"] = None
+        st["latest_status"] = None
+        st["last_drawn_preview"] = None
+        st["last_drawn_status"] = None
         fu = Fuser(
             cfg,
-            log=lambda m: (root.after(0, lambda msg=m: status_v.set(msg) if st["fuser"] is fu else None) if not fu.stop_evt.is_set() else None),
+            log=lambda m: (st.__setitem__("latest_status", m) if (st["fuser"] is fu and not fu.stop_evt.is_set()) else None),
             on_state=lambda s: on_live_state(s) if not fu.stop_evt.is_set() else None,
         )
         st["fuser"] = fu
@@ -797,12 +836,13 @@ def run_gui(cfg, cfg_path):
             try:
                 fu.run()
             except Exception as e:
-                if not fu.stop_evt.is_set():
-                    root.after(0, lambda err=str(e): status_v.set("Error: %s" % err) if st["fuser"] is fu else None)
+                if not fu.stop_evt.is_set() and st["fuser"] is fu:
+                    st["latest_status"] = "Error: %s" % e
 
         t = threading.Thread(target=worker, daemon=True)
         st["thread"] = t
         t.start()
+        poll_ui()
 
     def stop_checkrate(hide=False):
         aid = st["cr_after"]
@@ -937,6 +977,9 @@ def run_gui(cfg, cfg_path):
 
     def stop():
         stop_checkrate(hide=True)
+        stop_ui_poll()
+        st["latest_preview"] = None
+        st["latest_status"] = None
         fu = st["fuser"]
         t = st["thread"]
         st["fuser"] = None

@@ -230,6 +230,14 @@ def flush_events():
     lib.SDL_FlushEvents(0, 0xFFFFFFFF)
 
 
+def set_hidapi_ignore_devices(vid_pids):
+    """Set SDL_HIDAPI_IGNORE_DEVICES hint (e.g. '0x054c/0x0df2') so SDL3 skips our virtual output."""
+    lib = _load_sdl3()
+    items = ["0x%04x/0x%04x" % (int(v) & 0xFFFF, int(p) & 0xFFFF) for v, p in (vid_pids or ()) if v or p]
+    val = ",".join(items)
+    lib.SDL_SetHint(b"SDL_HIDAPI_IGNORE_DEVICES", val.encode("ascii"))
+
+
 def _is_virtual_sdl_device(lib, jid, path_str):
     if drivers.is_virtual_device_path(path_str):
         return True
@@ -361,7 +369,7 @@ def find_device(spec, require_gyro=False):
 class SdlPad:
     """Reads a physical game controller through SDL3 (buttons, paddles, extra buttons, sticks, triggers, IMU)."""
 
-    def __init__(self, dev_info):
+    def __init__(self, dev_info, enable_sensors=True):
         self.lib = _load_sdl3()
         self.jid = dev_info["jid"]
         self.gc = self.lib.SDL_OpenGamepad(self.jid)
@@ -379,12 +387,20 @@ class SdlPad:
 
         self.has_gyro = bool(self.lib.SDL_GamepadHasSensor(self.gc, SDL_SENSOR_GYRO))
         self.has_accel = bool(self.lib.SDL_GamepadHasSensor(self.gc, SDL_SENSOR_ACCEL))
+        self._sensors_enabled = False
+        if enable_sensors:
+            self.enable_sensors()
+        self._gbuf = (ctypes.c_float * 3)()
+        self._abuf = (ctypes.c_float * 3)()
+
+    def enable_sensors(self):
+        if self._sensors_enabled or not self.gc:
+            return
         if self.has_gyro:
             self.lib.SDL_SetGamepadSensorEnabled(self.gc, SDL_SENSOR_GYRO, True)
         if self.has_accel:
             self.lib.SDL_SetGamepadSensorEnabled(self.gc, SDL_SENSOR_ACCEL, True)
-        self._gbuf = (ctypes.c_float * 3)()
-        self._abuf = (ctypes.c_float * 3)()
+        self._sensors_enabled = True
 
     def _axis(self, a):
         v = int(self.lib.SDL_GetGamepadAxis(self.gc, a))
@@ -690,7 +706,7 @@ class XInputPad:
         self._connected = False
 
 
-def open_pad(dev_info):
+def open_pad(dev_info, enable_sensors=True):
     if (
         sys.platform == "win32"
         and dev_info.get("is_gamepad")
@@ -704,7 +720,7 @@ def open_pad(dev_info):
                 return XInputPad(slot, dev_info)
             except Exception:
                 pass
-    return SdlPad(dev_info) if dev_info.get("is_gamepad") else SdlJoystickPad(dev_info)
+    return SdlPad(dev_info, enable_sensors=enable_sensors) if dev_info.get("is_gamepad") else SdlJoystickPad(dev_info)
 
 
 class RawHidGyro:

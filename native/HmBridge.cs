@@ -46,6 +46,7 @@ public static unsafe class Exports
         public readonly byte[] Sony = new byte[64];
         public byte SonySeq;
         public uint SonyCounter;
+        public uint SonyLastTicks;
         public byte SonyTpId;
         public bool SonyTpWasDown;
         public ulong Noise = 0x9E3779B97F4A7C15UL;
@@ -826,6 +827,8 @@ public static unsafe class Exports
         PutI16(r, 26, Clamp16(gZ * 8192.0f));
 
         uint ticks = unchecked((uint)(s.Clock.Elapsed.TotalSeconds * 3_000_000.0));
+        if (ticks == s.SonyLastTicks) ticks = unchecked(ticks + 1u);
+        s.SonyLastTicks = ticks;
         PutU32(r, 28, ticks);
         r[32] = 0x18;
 

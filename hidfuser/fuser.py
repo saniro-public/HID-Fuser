@@ -14,8 +14,10 @@ _PROCESS_POWER_THROTTLING = 4
 _EXECUTION_SPEED = 0x1
 _IGNORE_TIMER_RESOLUTION = 0x4
 _ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
-_THREAD_PRIORITY_HIGHEST = 2
+_THREAD_PRIORITY_ABOVE_NORMAL = 1
 _THREAD_PRIORITY_NORMAL = 0
+_CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002
+_TIMER_ALL_ACCESS = 0x001F0003
 
 
 class _PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
@@ -24,6 +26,62 @@ class _PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
         ("ControlMask", ctypes.c_uint32),
         ("StateMask", ctypes.c_uint32),
     ]
+
+
+class _WinWaitTimer:
+    """High-resolution Windows waitable timer that yields the CPU and GIL during sub-millisecond waits."""
+
+    def __init__(self):
+        self._handle = None
+        self._k32 = None
+        self._due = ctypes.c_int64(0)
+        if sys.platform != "win32":
+            return
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.CreateWaitableTimerExW.argtypes = [
+                ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32
+            ]
+            k32.CreateWaitableTimerExW.restype = ctypes.c_void_p
+            k32.SetWaitableTimer.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64),
+                ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ]
+            k32.SetWaitableTimer.restype = ctypes.c_int
+            k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            k32.WaitForSingleObject.restype = ctypes.c_uint32
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            h = k32.CreateWaitableTimerExW(
+                None, None, _CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, _TIMER_ALL_ACCESS
+            )
+            if h:
+                self._handle = h
+                self._k32 = k32
+        except Exception:
+            self._handle = None
+            self._k32 = None
+
+    @property
+    def available(self):
+        return self._handle is not None
+
+    def wait(self, seconds):
+        if self._handle is None or seconds <= 0.0:
+            return False
+        self._due.value = -max(1, int(seconds * 10_000_000))
+        if not self._k32.SetWaitableTimer(self._handle, ctypes.byref(self._due), 0, None, None, 0):
+            return False
+        self._k32.WaitForSingleObject(self._handle, 100)
+        return True
+
+    def close(self):
+        if self._handle is not None:
+            try:
+                self._k32.CloseHandle(self._handle)
+            except Exception:
+                pass
+            self._handle = None
 
 
 def _set_high_perf_priority():
@@ -54,7 +112,7 @@ def _set_high_perf_priority():
         except Exception:
             pass
         try:
-            k32.SetThreadPriority(thr, _THREAD_PRIORITY_HIGHEST)
+            k32.SetThreadPriority(thr, _THREAD_PRIORITY_ABOVE_NORMAL)
             return True
         except Exception:
             return False
@@ -98,6 +156,48 @@ class Fuser:
         self._cal_samples = []
         self._cal_cb = None
         self._send_ts_ns = deque(maxlen=4096)
+        self._rumble_lock = threading.Lock()
+        self._rumble_evt = threading.Event()
+        self._rumble_pending = None
+        self._rumble_thread = None
+
+    def _queue_rumble(self, rum):
+        with self._rumble_lock:
+            self._rumble_pending = rum
+        self._rumble_evt.set()
+
+    def _rumble_worker(self):
+        last_sent = None
+        last_t = 0.0
+        while not self.stop_evt.is_set():
+            if not self._rumble_evt.wait(0.1):
+                continue
+            self._rumble_evt.clear()
+            with self._rumble_lock:
+                rum = self._rumble_pending
+                self._rumble_pending = None
+            if rum is None or self.stop_evt.is_set():
+                continue
+            if rum == (0, 0, 0, 0) and last_sent == (0, 0, 0, 0):
+                continue
+            wait_s = 0.015 - (time.perf_counter() - last_t)
+            if wait_s > 0.0:
+                if self.stop_evt.wait(wait_s):
+                    break
+                with self._rumble_lock:
+                    if self._rumble_pending is not None:
+                        rum = self._rumble_pending
+                        self._rumble_pending = None
+                if rum == (0, 0, 0, 0) and last_sent == (0, 0, 0, 0):
+                    continue
+            pad = self.pad
+            if pad is not None:
+                try:
+                    pad.send_rumble(*rum)
+                    last_sent = rum
+                    last_t = time.perf_counter()
+                except Exception:
+                    pass
 
     def _needs_sdl_pump(self):
         return bool(
@@ -239,7 +339,7 @@ class Fuser:
                 "Pad device '%s' not found. Click 'Refresh devices' and pick a connected controller."
                 % (c["pad"].get("match") or "?")
             )
-        self.pad = sources.open_pad(pad_info)
+        self.pad = sources.open_pad(pad_info, enable_sensors=False)
         self.pad_info = {"name": self.pad.name, "vid": self.pad.vid, "pid": self.pad.pid}
 
         self.gyro, self.gyro_info, self._same_device = self._open_gyro_source(pad_info)
@@ -253,6 +353,9 @@ class Fuser:
             self.gyro = self.pad
             self.gyro_info = dict(self.pad_info)
             self._same_device = True
+        if self._same_device or self.gyro is self.pad:
+            if hasattr(self.pad, "enable_sensors"):
+                self.pad.enable_sensors()
 
         self.extra = None
         self.extra_info = None
@@ -423,11 +526,13 @@ class Fuser:
             try:
                 pad_info = self._find_pad_with_gamesir_fallback(self.cfg["pad"])
                 if pad_info is not None:
-                    self.pad = sources.open_pad(pad_info)
+                    self.pad = sources.open_pad(pad_info, enable_sensors=self._same_device)
                     self.pad_info = {"name": self.pad.name, "vid": self.pad.vid, "pid": self.pad.pid}
                     if self._same_device:
                         self.gyro = self.pad
                         self.gyro_info = dict(self.pad_info)
+                        if hasattr(self.pad, "enable_sensors"):
+                            self.pad.enable_sensors()
                     self.log("Reconnected pad: %s (now hidden from Steam)" % self.pad.name)
             except Exception:
                 pass
@@ -493,6 +598,8 @@ class Fuser:
         self.sw_hider = None
         timer_set = False
         prio_set = False
+        ignored_out_vp = False
+        wait_timer = None
         try:
             # 2. Cloak physical HID/XInput interfaces from Steam/games
             if self.cfg.get("hide_physical", True):
@@ -528,7 +635,22 @@ class Fuser:
             else:
                 self.hid_status = "HidHide: OFF (disabled in UI)"
 
-            # 3. Create virtual fused controller
+            # 3. Ignore our own virtual output in HIDFuser's SDL3 before creating it so we never
+            #    open and drain 1000Hz reports back out of WUDFHost.exe on the fusion thread.
+            input_vps = {
+                (int(i["vid"]), int(i["pid"]))
+                for i in (self.pad_info, self.gyro_info, self.extra_info)
+                if i and (i.get("vid") or i.get("pid"))
+            }
+            out_vp = outputs.resolve_output_vid_pid(self.cfg.get("output", "dualsense-edge"))
+            if out_vp != (0, 0) and out_vp not in input_vps:
+                try:
+                    sources.set_hidapi_ignore_devices([out_vp])
+                    ignored_out_vp = True
+                except Exception:
+                    pass
+
+            # 4. Create virtual fused controller
             self._open_output()
             self.out.prime(State())
             extra_txt = (" | Extra: %s" % self.extra.name) if self.extra is not None else ""
@@ -541,6 +663,14 @@ class Fuser:
             period = 1.0 / rate
             dz = float(self.cfg.get("deadzone", 0.0))
             rumble_on = bool(self.cfg.get("rumble_passthrough", True))
+            if rumble_on:
+                self._rumble_evt.clear()
+                with self._rumble_lock:
+                    self._rumble_pending = None
+                self._rumble_thread = threading.Thread(
+                    target=self._rumble_worker, name="HIDFuser-Rumble", daemon=True
+                )
+                self._rumble_thread.start()
             s = State()
             preview_tick = 0
             if sys.platform == "win32":
@@ -550,6 +680,7 @@ class Fuser:
                 except Exception:
                     pass
                 prio_set = _set_high_perf_priority()
+                wait_timer = _WinWaitTimer()
             last_diag = time.perf_counter()
             last_conn = time.perf_counter()
             next_t = time.perf_counter()
@@ -634,7 +765,7 @@ class Fuser:
                 if rumble_on and self.pad is not None:
                     rum = self.out.poll_rumble()
                     if rum is not None:
-                        self.pad.send_rumble(*rum)
+                        self._queue_rumble(rum)
 
                 if self.on_state is not None:
                     preview_tick += 1
@@ -649,12 +780,27 @@ class Fuser:
                 rem = next_t - time.perf_counter()
                 if rem < -period:
                     next_t = time.perf_counter()
+                elif wait_timer is not None and wait_timer.available:
+                    if rem > 0.00045:
+                        wait_timer.wait(rem - 0.00030)
+                    while time.perf_counter() < next_t:
+                        pass
                 else:
                     if rem > 0.002:
                         time.sleep(rem - 0.0015)
                     while time.perf_counter() < next_t:
                         pass
         finally:
+            self._rumble_evt.set()
+            if self._rumble_thread is not None:
+                try:
+                    self._rumble_thread.join(timeout=0.5)
+                except Exception:
+                    pass
+                self._rumble_thread = None
+            if wait_timer is not None:
+                wait_timer.close()
+                wait_timer = None
             if prio_set:
                 _restore_thread_priority()
             if timer_set:
@@ -665,6 +811,11 @@ class Fuser:
             self._maybe_finish_gyro_cal(force_cancel=True)
             if self.out is not None:
                 self.out.close()
+            if ignored_out_vp:
+                try:
+                    sources.set_hidapi_ignore_devices([])
+                except Exception:
+                    pass
             self._close_inputs()
             if self.sw_hider is not None:
                 self.sw_hider.stop()

@@ -392,6 +392,39 @@ def normalize_output_key(key):
     return LEGACY_ALIASES.get(key, key)
 
 
+_PRESET_VID_PIDS = {
+    "dualsense-edge":      (0x054C, 0x0DF2),
+    "dualsense":           (0x054C, 0x0CE6),
+    "dualshock-4-v2":      (0x054C, 0x09CC),
+    "switch-pro-usb":      (0x057E, 0x2009),
+    "sinput":              (0x2E8A, 0x10C6),
+    "flydigi-vader-5-pro": (0x37D7, 0x2401),
+    "vader-4-pro":         (0x37D7, 0x2401),
+    "xbox-elite-v2":       (0x045E, 0x0B00),
+    "xbox-360-wired":      (0x045E, 0x028E),
+}
+
+
+def resolve_output_vid_pid(output_key, native_target=None):
+    """Return (vid, pid) for a virtual output profile, or (0, 0) for native clones / unknown IDs."""
+    key = normalize_output_key(output_key)
+    if key in ("native_pad", "native_gyro"):
+        return (0, 0)
+    if key.startswith("profile:"):
+        key = key.split(":", 1)[1]
+    vp = _PRESET_VID_PIDS.get(key.lower())
+    if vp is not None:
+        return vp
+    try:
+        key_low = key.lower()
+        for p in list_catalog_profiles():
+            if str(p.get("id", "")).lower() == key_low:
+                return (int(p.get("vid", 0) or 0), int(p.get("pid", 0) or 0))
+    except Exception:
+        pass
+    return (0, 0)
+
+
 class MaestroOutput:
     """Active virtual controller managed through HIDMaestro."""
 

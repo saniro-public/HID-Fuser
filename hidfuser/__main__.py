@@ -151,7 +151,16 @@ def main():
         assert abs(xs.lt - (128 / 255.0)) < 1e-5 and abs(xs.rt - 1.0) < 1e-5
         sources.pump_fast()
         sources.flush_events()
-        t("xbox gip, xinput & ancestor cloak ok (%d gip devs)" % len(gips))
+        assert outputs.resolve_output_vid_pid("dualsense-edge") == (0x054C, 0x0DF2)
+        assert outputs.resolve_output_vid_pid("native_pad") == (0, 0)
+        sources.set_hidapi_ignore_devices([(0x054C, 0x0DF2)])
+        sources.set_hidapi_ignore_devices([])
+        from .fuser import _WinWaitTimer
+        wt = _WinWaitTimer()
+        if wt.available:
+            wt.wait(0.0005)
+        wt.close()
+        t("xbox gip, xinput, wait timer & ancestor cloak ok (%d gip devs)" % len(gips))
         import os
         import subprocess
         broker_exe = drivers.resource_path("drivers", "GipBroker.exe")
