@@ -92,7 +92,31 @@ def main():
         assert abs(cs["interval"]["max"] - 3.0) < 1e-6
         assert abs(cs["interval"]["sd"] - 1.0) < 1e-6
         assert abs(cs["rate"]["mean"] - 500.0) < 1e-6
-        t("gyro bias & checkrate ok")
+        # Accelerometer LPF checks (init, smoothing, noise delta bound, NaN guard, bypass)
+        af = Fuser({"gyro": {"accel_lpf_hz": 10.0}})
+        assert af._filter_accel((0.1, 9.8, -0.2), 0.001) == (0.1, 9.8, -0.2)
+        f1 = af._filter_accel((1.1, 9.8, -0.2), 0.001)
+        assert 0.14 < f1[0] < 0.19 and abs(f1[1] - 9.8) < 1e-6
+        assert af._filter_accel((float("nan"), float("inf"), 0.0), 0.001) == f1
+        import random as _random
+        _rng = _random.Random(42)
+        af2 = Fuser({"gyro": {"accel_lpf_hz": 10.0}})
+        prev_a = af2._filter_accel((0.0, 9.80665, 0.0), 0.001)
+        max_dg = 0.0
+        for _ in range(1000):
+            cur_a = af2._filter_accel(
+                (_rng.gauss(0.0, 0.018), 9.80665 + _rng.gauss(0.0, 0.018), _rng.gauss(0.0, 0.018)),
+                0.001,
+            )
+            dg = (((cur_a[0] - prev_a[0]) ** 2 + (cur_a[1] - prev_a[1]) ** 2 + (cur_a[2] - prev_a[2]) ** 2) ** 0.5) / 9.80665
+            if dg > max_dg:
+                max_dg = dg
+            prev_a = cur_a
+        assert max_dg < 0.001, "Expected accel LPF max delta < 0.001G, got %.6fG" % max_dg
+        af_off = Fuser({"gyro": {"accel_lpf_hz": 0.0}})
+        assert af_off._filter_accel((0.0, 9.8, 0.0), 0.001) == (0.0, 9.8, 0.0)
+        assert af_off._filter_accel((1.5, 9.8, -0.5), 0.001) == (1.5, 9.8, -0.5)
+        t("gyro bias, accel lpf & checkrate ok")
         gips = outputs.list_gip_devices()
         assert isinstance(gips, list)
         gpay = bytearray(60)

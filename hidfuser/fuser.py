@@ -2,6 +2,7 @@
 into a single virtual HID output (DualSense Edge, Switch Pro, or cloned native Pad/Gyro HID)."""
 from collections import deque
 import ctypes
+import math
 import sys
 import threading
 import time
@@ -160,6 +161,7 @@ class Fuser:
         self._rumble_evt = threading.Event()
         self._rumble_pending = None
         self._rumble_thread = None
+        self._accel_filt = None
 
     def _queue_rumble(self, rum):
         with self._rumble_lock:
@@ -409,6 +411,24 @@ class Fuser:
             z * sc * (-1.0 if inv[2] else 1.0),
         )
 
+    def _filter_accel(self, accel, period):
+        """1st-order EMA low-pass filter on accelerometer only (gyro stays raw)."""
+        ax, ay, az = float(accel[0]), float(accel[1]), float(accel[2])
+        if not (math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az)):
+            return self._accel_filt if self._accel_filt is not None else (0.0, 9.80665, 0.0)
+        fc = float((self.cfg.get("gyro") or {}).get("accel_lpf_hz", 10.0))
+        if fc <= 0.0 or period <= 0.0 or self._accel_filt is None:
+            self._accel_filt = (ax, ay, az)
+            return self._accel_filt
+        tau = 1.0 / (2.0 * math.pi * fc)
+        alpha = min(1.0, max(1e-4, period / (tau + period)))
+        fx, fy, fz = self._accel_filt
+        fx += alpha * (ax - fx)
+        fy += alpha * (ay - fy)
+        fz += alpha * (az - fz)
+        self._accel_filt = (fx, fy, fz)
+        return self._accel_filt
+
     def start_gyro_calibration(self, duration_s=2.0, on_done=None):
         """Sample raw gyro readings inside the active run loop and compute mean resting bias."""
         with self._cal_lock:
@@ -510,6 +530,7 @@ class Fuser:
             except Exception:
                 pass
             self.gyro = None
+            self._accel_filt = None
             if was_shared:
                 self.extra = None
             self.log("Gyro device unplugged — waiting for reconnect...")
@@ -531,6 +552,7 @@ class Fuser:
                     if self._same_device:
                         self.gyro = self.pad
                         self.gyro_info = dict(self.pad_info)
+                        self._accel_filt = None
                         if hasattr(self.pad, "enable_sensors"):
                             self.pad.enable_sensors()
                     self.log("Reconnected pad: %s (now hidden from Steam)" % self.pad.name)
@@ -543,6 +565,7 @@ class Fuser:
                 if g is not None:
                     self.gyro = g
                     self.gyro_info = g_info
+                    self._accel_filt = None
                     if self._shared_gyro_extra:
                         self.extra = g
                         self.extra_info = dict(g_info)
@@ -672,6 +695,7 @@ class Fuser:
                 )
                 self._rumble_thread.start()
             s = State()
+            self._accel_filt = None
             preview_tick = 0
             if sys.platform == "win32":
                 try:
@@ -725,7 +749,7 @@ class Fuser:
                                 self._cal_samples.append((float(gy[0]), float(gy[1]), float(gy[2])))
                         s.gyro = self._fix_gyro(gy)
                     if ac is not None:
-                        s.accel = ac
+                        s.accel = self._filter_accel(ac, period)
 
                 # Merge analog trigger fallback from Xbox GIP telemetry (never lowers working SDL triggers)
                 trig_sources = (self.gyro,) if self.extra is self.gyro else (self.gyro, self.extra)
