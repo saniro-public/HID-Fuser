@@ -43,10 +43,12 @@ public static unsafe class Exports
         public ushort RumbleLeftTrig;
         public ushort RumbleRightTrig;
         public bool IsEdge;
+        public bool SonyDirect;
         public readonly byte[] Sony = new byte[64];
         public byte SonySeq;
         public uint SonyCounter;
         public uint SonyLastTicks;
+        public bool SonyHasTicks;
         public byte SonyTpId;
         public bool SonyTpWasDown;
         public ulong Noise = 0x9E3779B97F4A7C15UL;
@@ -385,9 +387,18 @@ public static unsafe class Exports
         {
             try { HMContext.RemoveAllVirtualControllers(preserveInstall: true); } catch { }
         }
+        bool sonyDirect = false;
         if (mode == MODE_SONY)
         {
-            try { profile = BuildSonyDirectProfile(profile); } catch { }
+            try
+            {
+                profile = BuildSonyDirectProfile(profile);
+                sonyDirect = true;
+            }
+            catch (Exception ex)
+            {
+                SetError($"BuildSonyDirectProfile fallback: {ex.GetType().Name}: {ex.Message}");
+            }
         }
         var ctrl = s_ctx!.CreateController(profile);
         var slot = new CtrlSlot
@@ -398,6 +409,7 @@ public static unsafe class Exports
             FlydigiDeviceId = flydigiDeviceId,
         };
         slot.IsEdge = string.Equals(profile.Id, "dualsense-edge", StringComparison.OrdinalIgnoreCase);
+        slot.SonyDirect = sonyDirect;
         AttachOutputHandlers(slot);
         if (mode == MODE_SONY)
         {
@@ -594,6 +606,7 @@ public static unsafe class Exports
             sb.Append($",\"inputReportSize\":{p.InputReportSize}");
             sb.Append($",\"frames\":{Interlocked.Read(ref slot.Frames)}");
             sb.Append($",\"hostOutputs\":{Interlocked.Read(ref slot.HostOutputs)}");
+            sb.Append($",\"sonyDirect\":{(slot.SonyDirect ? "true" : "false")}");
             sb.Append("}");
             return ReplaceUtf8Buf(ref s_infoJsonPtr, sb.ToString());
         }
@@ -797,6 +810,22 @@ public static unsafe class Exports
         return (byte)Math.Clamp((int)MathF.Round((v + 1.0f) * 127.5f), 0, 255);
     }
 
+    // Pure 64-bit integer conversion to Sony's 3 MHz wrapping 32-bit sensor clock.
+    // Avoids unchecked((uint)(double)) saturation in .NET 9/10 NativeAOT after 23m 51.655s
+    // and enforces strict forward progression across sub-tick calls and 32-bit wrap.
+    private static uint ComputeSonyTicks(ulong elapsedTicks, ulong freq, ref uint lastTicks, ref bool hasTicks)
+    {
+        if (freq == 0) freq = 1;
+        ulong totalTicks = (elapsedTicks / freq) * 3_000_000UL
+                         + ((elapsedTicks % freq) * 3_000_000UL) / freq;
+        uint ticks = unchecked((uint)totalTicks);
+        if (hasTicks && unchecked((int)(ticks - lastTicks)) <= 0)
+            ticks = unchecked(lastTicks + 1u);
+        lastTicks = ticks;
+        hasTicks = true;
+        return ticks;
+    }
+
     // Builds a hardware-faithful 64-byte DualSense (Edge) USB input report 0x01 and submits it
     // through the extended-report path (no inputDefaults clobbering).
     private static void SubmitSony(CtrlSlot s, uint m, byte hat,
@@ -856,9 +885,11 @@ public static unsafe class Exports
         PutI16(r, 24, Clamp16(gY * 8192.0f));
         PutI16(r, 26, Clamp16(gZ * 8192.0f));
 
-        uint ticks = unchecked((uint)(s.Clock.Elapsed.TotalSeconds * 3_000_000.0));
-        if (ticks == s.SonyLastTicks) ticks = unchecked(ticks + 1u);
-        s.SonyLastTicks = ticks;
+        uint ticks = ComputeSonyTicks(
+            (ulong)s.Clock.ElapsedTicks,
+            (ulong)Stopwatch.Frequency,
+            ref s.SonyLastTicks,
+            ref s.SonyHasTicks);
         PutU32(r, 28, ticks);
         r[32] = 0x18;
 
@@ -1041,6 +1072,86 @@ public static unsafe class Exports
         }
         try { slot.Controller.Dispose(); } catch { }
         return 0;
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "hm_selftest_sony")]
+    public static int SelfTestSony()
+    {
+        lock (s_lock)
+        {
+            try
+            {
+                if (s_ctx == null)
+                {
+                    SetError("hm_init must be called first");
+                    return -1;
+                }
+
+                foreach (var id in new[] { "dualsense-edge", "dualsense" })
+                {
+                    var p = s_ctx.GetProfile(id);
+                    if (p == null)
+                    {
+                        SetError($"Profile '{id}' not found in catalog");
+                        return -1;
+                    }
+                    var built = BuildSonyDirectProfile(p);
+                    if (built.VendorId != p.VendorId || built.ProductId != p.ProductId || built.InputReportSize != 64)
+                    {
+                        SetError($"BuildSonyDirectProfile mismatch for '{id}': {built.VendorId:X4}:{built.ProductId:X4} size={built.InputReportSize}");
+                        return -1;
+                    }
+                }
+
+                const ulong freq = 10_000_000UL;
+                uint last = 0;
+                bool has = false;
+
+                uint a0 = ComputeSonyTicks(0UL, freq, ref last, ref has);
+                uint a1 = ComputeSonyTicks(0UL, freq, ref last, ref has);
+                uint a2 = ComputeSonyTicks(0UL, freq, ref last, ref has);
+                if (a0 != 0u || a1 != 1u || a2 != 2u)
+                {
+                    SetError($"ComputeSonyTicks monotonic fail: {a0}, {a1}, {a2}");
+                    return -1;
+                }
+
+                uint w1 = ComputeSonyTicks(14_316_550_000UL, freq, ref last, ref has);
+                uint w2 = ComputeSonyTicks(14_316_560_000UL, freq, ref last, ref has);
+                if (w1 != 0xFFFFF708u || w2 != 704u || unchecked(w2 - w1) != 3000u)
+                {
+                    SetError($"ComputeSonyTicks wrap fail: w1=0x{w1:X8} w2=0x{w2:X8} dt={unchecked(w2 - w1)}");
+                    return -1;
+                }
+
+                last = 0xFFFFFFFFu;
+                has = true;
+                uint m1 = ComputeSonyTicks(14_316_557_650UL, freq, ref last, ref has);
+                uint m2 = ComputeSonyTicks(14_316_557_650UL, freq, ref last, ref has);
+                if (m1 != 0u || m2 != 1u)
+                {
+                    SetError($"ComputeSonyTicks uint.MaxValue wrap fail: m1=0x{m1:X8} m2=0x{m2:X8}");
+                    return -1;
+                }
+
+                last = 0u;
+                has = false;
+                uint h1 = ComputeSonyTicks(36_000_000_000UL, freq, ref last, ref has);
+                uint h2 = ComputeSonyTicks(36_000_010_000UL, freq, ref last, ref has);
+                if (unchecked(h2 - h1) != 3000u)
+                {
+                    SetError($"ComputeSonyTicks 1h delta fail: h1=0x{h1:X8} h2=0x{h2:X8} dt={unchecked(h2 - h1)}");
+                    return -1;
+                }
+
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                SetError($"{ex.GetType().Name}: {ex.Message}");
+                return -1;
+            }
+        }
     }
 
     [UnmanagedCallersOnly(EntryPoint = "hm_shutdown")]

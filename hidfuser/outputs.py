@@ -118,6 +118,9 @@ def _load_bridge():
     lib.hm_get_controller_info.argtypes = [ctypes.c_int]
     lib.hm_get_controller_info.restype = ctypes.c_char_p
 
+    lib.hm_selftest_sony.argtypes = []
+    lib.hm_selftest_sony.restype = ctypes.c_int
+
     lib.hm_submit_state.argtypes = [
         ctypes.c_int,     # handle
         ctypes.c_uint32,  # hmButtons
@@ -386,6 +389,13 @@ def list_catalog_profiles():
     return json.loads(raw.decode(errors="replace"))
 
 
+def selftest_sony():
+    lib = _load_bridge()
+    init_bridge(install_driver=False)
+    if lib.hm_selftest_sony() != 0:
+        raise RuntimeError("hm_selftest_sony failed: %s" % last_error())
+
+
 def normalize_output_key(key):
     if not key:
         return "dualsense-edge"
@@ -517,7 +527,11 @@ class MaestroOutput:
         i = json.loads(p.decode(errors="replace"))
         frames = i.get("frames", 0)
         host_out = i.get("hostOutputs", 0)
-        txt = "%s | frames %d, host output pkts %d" % (self.profile_id, frames, host_out)
+        if self.mode == "sony-ds5-usb":
+            sony_mode = "direct" if i.get("sonyDirect") else "stream-fallback"
+            txt = "%s | frames %d, host output pkts %d (%s)" % (self.profile_id, frames, host_out, sony_mode)
+        else:
+            txt = "%s | frames %d, host output pkts %d" % (self.profile_id, frames, host_out)
         if self.mode in ("sony-ds5-usb", "catalog-profile") and "dualsense" in self.profile_id and host_out == 0 and frames > 1500:
             txt += " | Steam hasn't talked to it yet: Steam > Settings > Controller > enable PlayStation Support"
         return txt
