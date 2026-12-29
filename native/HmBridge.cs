@@ -1116,6 +1116,8 @@ public static unsafe class Exports
                     return -1;
                 }
 
+                last = 0u;
+                has = false;
                 uint w1 = ComputeSonyTicks(14_316_550_000UL, freq, ref last, ref has);
                 uint w2 = ComputeSonyTicks(14_316_560_000UL, freq, ref last, ref has);
                 if (w1 != 0xFFFFF708u || w2 != 704u || unchecked(w2 - w1) != 3000u)
