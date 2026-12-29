@@ -153,8 +153,15 @@ def main():
         assert abs(xs.lt - (128 / 255.0)) < 1e-5 and abs(xs.rt - 1.0) < 1e-5
         sources.pump_fast()
         sources.flush_events()
+        assert sources.SDL_EVENT_JOYSTICK_UPDATE_COMPLETE == 0x608
         assert sources.SDL_EVENT_GAMEPAD_SENSOR_UPDATE == 0x659
+        assert sources.SDL_EVENT_GAMEPAD_UPDATE_COMPLETE == 0x65A
         assert sources.SDL_EVENT_SENSOR_UPDATE == 0x1200
+        from .fuser import _is_stale_nonzero_gyro
+        assert not _is_stale_nonzero_gyro(10.0, (1.0, 0.0, 0.0))
+        assert not _is_stale_nonzero_gyro(50.0, (0.0, 0.0, 0.0))
+        assert not _is_stale_nonzero_gyro(50.0, None)
+        assert _is_stale_nonzero_gyro(45.0, (0.5, 0.0, 0.0))
         assert outputs.resolve_output_vid_pid("dualsense-edge") == (0x054C, 0x0DF2)
         assert outputs.resolve_output_vid_pid("native_pad") == (0, 0)
         sources.set_hidapi_ignore_devices([(0x054C, 0x0DF2)])

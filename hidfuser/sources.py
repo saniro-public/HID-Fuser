@@ -24,8 +24,10 @@ SDL_AXIS_RIGHTY        = 3
 SDL_AXIS_LEFT_TRIGGER  = 4
 SDL_AXIS_RIGHT_TRIGGER = 5
 
-SDL_EVENT_GAMEPAD_SENSOR_UPDATE = 0x659
-SDL_EVENT_SENSOR_UPDATE         = 0x1200
+SDL_EVENT_JOYSTICK_UPDATE_COMPLETE = 0x608
+SDL_EVENT_GAMEPAD_SENSOR_UPDATE    = 0x659
+SDL_EVENT_GAMEPAD_UPDATE_COMPLETE  = 0x65A
+SDL_EVENT_SENSOR_UPDATE            = 0x1200
 
 # SDL3 SDL_GamepadButton enum -> normalized State button key
 _BTN_MAP = {
@@ -212,7 +214,9 @@ def init(force_reinit=False):
     if not lib.SDL_Init(SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK | SDL_INIT_SENSOR | SDL_INIT_EVENTS):
         err = lib.SDL_GetError()
         raise RuntimeError("SDL3 init failed: %s" % (err.decode(errors="replace") if err else "unknown"))
+    lib.SDL_SetEventEnabled(SDL_EVENT_JOYSTICK_UPDATE_COMPLETE, False)
     lib.SDL_SetEventEnabled(SDL_EVENT_GAMEPAD_SENSOR_UPDATE, False)
+    lib.SDL_SetEventEnabled(SDL_EVENT_GAMEPAD_UPDATE_COMPLETE, False)
     lib.SDL_SetEventEnabled(SDL_EVENT_SENSOR_UPDATE, False)
     _initialized = True
     lib.SDL_PumpEvents()

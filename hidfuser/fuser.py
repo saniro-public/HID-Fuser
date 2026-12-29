@@ -10,6 +10,16 @@ from .state import State
 
 EXTRA_KEYS = ("rp1", "lp1", "rp2", "lp2", "c", "z")
 
+_GYRO_STALE_ZERO_MS = 40.0
+_GYRO_NONZERO_RADS = 0.035  # ~2 deg/s
+
+
+def _is_stale_nonzero_gyro(stale_ms, gy):
+    """True when the IMU has produced the exact same non-trivial gyro rate for >40ms (packet dropout)."""
+    if gy is None or stale_ms <= _GYRO_STALE_ZERO_MS:
+        return False
+    return (abs(gy[0]) + abs(gy[1]) + abs(gy[2])) > _GYRO_NONZERO_RADS
+
 _PROCESS_POWER_THROTTLING = 4
 _EXECUTION_SPEED = 0x1
 _IGNORE_TIMER_RESOLUTION = 0x4
@@ -170,6 +180,7 @@ class Fuser:
         last_sent = None
         last_t = 0.0
         fail_streak = 0
+        slow_streak = 0
         unsupported_pad_id = None
         while not self.stop_evt.is_set():
             if not self._rumble_evt.wait(0.1):
@@ -199,12 +210,24 @@ class Fuser:
             if unsupported_pad_id is not None and pid != unsupported_pad_id:
                 unsupported_pad_id = None
                 fail_streak = 0
+                slow_streak = 0
             if unsupported_pad_id == pid:
                 continue
             try:
+                t_r0 = time.perf_counter()
                 ok = pad.send_rumble(*rum)
+                t_r1 = time.perf_counter()
+                rum_ms = (t_r1 - t_r0) * 1000.0
                 last_sent = rum
-                last_t = time.perf_counter()
+                last_t = t_r1
+                if rum_ms > 25.0:
+                    slow_streak += 1
+                    if slow_streak >= 2:
+                        unsupported_pad_id = pid
+                        self.log("Rumble disabled for %s (blocking %.0fms)" % (getattr(pad, "name", "pad"), rum_ms))
+                        continue
+                elif ok is not False:
+                    slow_streak = 0
                 if ok is False and any(rum):
                     fail_streak += 1
                     if fail_streak >= 3:
@@ -709,9 +732,16 @@ class Fuser:
             prev_loop_t = next_t
             win_max_ms = 0.0
             stall_count = 0
+            max_stall_ms = 0.0
             last_stall_detail = ""
             prev_sdl_ms = 0.0
             prev_out_ms = 0.0
+            prev_imu_sig = None
+            last_imu_change_t = next_t
+            win_gyro_gap_ms = 0.0
+            gyro_drop_count = 0
+            max_gyro_drop_ms = 0.0
+            in_gyro_drop = False
             iter_idx = 0
 
             while not self.stop_evt.is_set():
@@ -724,6 +754,8 @@ class Fuser:
                         win_max_ms = gap_ms
                     if gap_ms > 10.0:
                         stall_count += 1
+                        if gap_ms > max_stall_ms:
+                            max_stall_ms = gap_ms
                         last_stall_detail = "sdl %.1fms, out %.1fms" % (prev_sdl_ms, prev_out_ms)
 
                 needs_sdl = self._needs_sdl_pump()
@@ -760,11 +792,31 @@ class Fuser:
 
                 if self.gyro is not None:
                     gy, ac = self.gyro.read_motion()
+                    imu_sig = (gy, ac) if (gy is not None or ac is not None) else None
+                    if imu_sig is not None and imu_sig != prev_imu_sig:
+                        prev_imu_sig = imu_sig
+                        last_imu_change_t = t0
+                        in_gyro_drop = False
+                    stale_ms = (t0 - last_imu_change_t) * 1000.0
+                    if iter_idx > 5 and prev_imu_sig is not None:
+                        if stale_ms > win_gyro_gap_ms:
+                            win_gyro_gap_ms = stale_ms
+                        if _is_stale_nonzero_gyro(stale_ms, gy) or (stale_ms > 100.0 and ac is not None):
+                            if not in_gyro_drop:
+                                gyro_drop_count += 1
+                                in_gyro_drop = True
+                            if stale_ms > max_gyro_drop_ms:
+                                max_gyro_drop_ms = stale_ms
                     if gy is not None:
                         with self._cal_lock:
                             if self._cal_active:
                                 self._cal_samples.append((float(gy[0]), float(gy[1]), float(gy[2])))
-                        s.gyro = self._fix_gyro(gy)
+                        if _is_stale_nonzero_gyro(stale_ms, gy):
+                            s.gyro = (0.0, 0.0, 0.0)
+                        else:
+                            s.gyro = self._fix_gyro(gy)
+                    elif stale_ms > _GYRO_STALE_ZERO_MS:
+                        s.gyro = (0.0, 0.0, 0.0)
                     if ac is not None:
                         s.accel = ac
 
@@ -794,6 +846,8 @@ class Fuser:
                     last_diag = now
                     cur_max_ms = win_max_ms
                     win_max_ms = 0.0
+                    cur_gyro_gap_ms = win_gyro_gap_ms
+                    win_gyro_gap_ms = 0.0
                     if self.pad is not None and (self.gyro is not None or self._same_device):
                         try:
                             diag_msg = "%s | %s" % (self.hid_status, self.out.diagnostics())
@@ -805,8 +859,12 @@ class Fuser:
                                     if st_txt:
                                         diag_msg += " | " + st_txt
                             stall_txt = " | loop max %.1fms, stalls %d" % (cur_max_ms, stall_count)
-                            if stall_count > 0 and last_stall_detail:
-                                stall_txt += " (last: %s)" % last_stall_detail
+                            if stall_count > 0:
+                                stall_txt += " (max %.1fms, last: %s)" % (max_stall_ms, last_stall_detail)
+                            if self.gyro is not None:
+                                stall_txt += " | gyro gap %.0fms, drops %d" % (cur_gyro_gap_ms, gyro_drop_count)
+                                if gyro_drop_count > 0:
+                                    stall_txt += " (max %.0fms)" % max_gyro_drop_ms
                             diag_msg += stall_txt
                             self.log(diag_msg)
                         except Exception:
