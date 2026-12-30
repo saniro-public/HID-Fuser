@@ -48,21 +48,31 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cl.exe failed to build GipBroker.exe" }
           Get-Item "drivers/GipBroker.exe" | Select-Object Name, Length
 
-      - name: Build standalone HIDFuser.exe
+      - name: Build standalone HIDFuser.exe (regular and ratcheting)
         shell: pwsh
         run: |
           pip install -r requirements.txt pyinstaller
           pyinstaller --onefile --windowed --uac-admin --name HIDFuser --add-data "drivers;drivers" --collect-all hid run.py
+          if ($LASTEXITCODE -ne 0) { throw "pyinstaller regular build failed" }
+          pyinstaller --onefile --windowed --uac-admin --name HIDFuser --distpath dist_ratchet --workpath build_ratchet --add-data "drivers;drivers" --collect-all hid run_ratcheting.py
+          if ($LASTEXITCODE -ne 0) { throw "pyinstaller ratcheting build failed" }
 
       - name: Smoke test HIDFuser.exe (SDL3 + HmBridge + DualSense Edge catalog)
         shell: pwsh
         run: |
-          $p = Start-Process dist\HIDFuser.exe -ArgumentList selftest -PassThru -WorkingDirectory $PWD
-          if (-not $p.WaitForExit(60000)) { $p.Kill(); Write-Host "TIMEOUT during selftest" }
-          if (Test-Path trace.txt) { Get-Content trace.txt }
-          if (Test-Path $env:TEMP\HIDFuser_error.log) { Get-Content $env:TEMP\HIDFuser_error.log }
-          if (-not (Test-Path selftest.txt)) { throw "selftest failed" }
-          Get-Content selftest.txt
+          foreach ($exe in @("dist\HIDFuser.exe", "dist_ratchet\HIDFuser.exe")) {
+            Write-Host "=== Testing $exe ==="
+            Remove-Item -Force -ErrorAction SilentlyContinue selftest.txt, trace.txt
+            $p = Start-Process $exe -ArgumentList selftest -PassThru -WorkingDirectory $PWD
+            if (-not $p.WaitForExit(60000)) { $p.Kill(); Write-Host "TIMEOUT during selftest ($exe)" }
+            if (Test-Path trace.txt) { Get-Content trace.txt }
+            if (Test-Path $env:TEMP\HIDFuser_error.log) { Get-Content $env:TEMP\HIDFuser_error.log }
+            if (-not (Test-Path selftest.txt)) { throw "selftest failed for $exe" }
+            Get-Content selftest.txt
+          }
 
       - uses: actions/upload-artifact@v4
         with: { name: HIDFuser-exe, path: dist/HIDFuser.exe }
+
+      - uses: actions/upload-artifact@v4
+        with: { name: HIDFuser-ratcheting-exe, path: dist_ratchet/HIDFuser.exe }

@@ -826,6 +826,18 @@ public static unsafe class Exports
         return ticks;
     }
 
+    // Steam Input DualSense Edge layout maps bit 0x10/0x20 (Left/Right Fn) to L4/R4
+    // and bit 0x40/0x80 (Left/Right Back Paddle) to L5/R5.
+    private static byte EncodeSonyEdgeExtraBits(uint m)
+    {
+        byte b = 0;
+        if ((m & (1u << 14)) != 0) b |= 0x10; // lp1 (L4) -> Edge Left Fn  (Steam L4)
+        if ((m & (1u << 13)) != 0) b |= 0x20; // rp1 (R4) -> Edge Right Fn (Steam R4)
+        if ((m & (1u << 17)) != 0) b |= 0x40; // lp2 (L5) -> Edge Left Paddle  (Steam L5)
+        if ((m & (1u << 16)) != 0) b |= 0x80; // rp2 (R5) -> Edge Right Paddle (Steam R5)
+        return b;
+    }
+
     // Builds a hardware-faithful 64-byte DualSense (Edge) USB input report 0x01 and submits it
     // through the extended-report path (no inputDefaults clobbering).
     private static void SubmitSony(CtrlSlot s, uint m, byte hat,
@@ -868,12 +880,7 @@ public static unsafe class Exports
         if (tp) b10 |= 0x02;                    // touchpad click
         if ((m & (1u << 15)) != 0) b10 |= 0x04; // mic mute
         if (s.IsEdge)
-        {
-            if ((m & (1u << 17)) != 0) b10 |= 0x10; // Left Fn
-            if ((m & (1u << 16)) != 0) b10 |= 0x20; // Right Fn
-            if ((m & (1u << 14)) != 0) b10 |= 0x40; // Left back paddle
-            if ((m & (1u << 13)) != 0) b10 |= 0x80; // Right back paddle
-        }
+            b10 |= EncodeSonyEdgeExtraBits(m);
         r[10] = b10;
 
         PutU32(r, 12, ++s.SonyCounter);
@@ -1143,6 +1150,15 @@ public static unsafe class Exports
                 if (unchecked(h2 - h1) != 3000u)
                 {
                     SetError($"ComputeSonyTicks 1h delta fail: h1=0x{h1:X8} h2=0x{h2:X8} dt={unchecked(h2 - h1)}");
+                    return -1;
+                }
+
+                if (EncodeSonyEdgeExtraBits(1u << 14) != 0x10 ||
+                    EncodeSonyEdgeExtraBits(1u << 13) != 0x20 ||
+                    EncodeSonyEdgeExtraBits(1u << 17) != 0x40 ||
+                    EncodeSonyEdgeExtraBits(1u << 16) != 0x80)
+                {
+                    SetError("EncodeSonyEdgeExtraBits L4/R4/L5/R5 mapping check failed");
                     return -1;
                 }
 

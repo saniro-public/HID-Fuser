@@ -162,6 +162,14 @@ def main():
         assert not _is_stale_nonzero_gyro(50.0, (0.0, 0.0, 0.0))
         assert not _is_stale_nonzero_gyro(50.0, None)
         assert _is_stale_nonzero_gyro(45.0, (0.5, 0.0, 0.0))
+        rs = _State()
+        rs.buttons["lp1"] = True
+        assert Fuser._consume_ratchet_button(rs, "lp1") and not rs.buttons["lp1"]
+        assert not Fuser._consume_ratchet_button(rs, "lp1")
+        rs.lt = 0.8
+        assert Fuser._consume_ratchet_button(rs, "lt") and rs.lt == 0.0
+        rs.lt = 0.1
+        assert not Fuser._consume_ratchet_button(rs, "lt") and rs.lt == 0.0
         assert outputs.resolve_output_vid_pid("dualsense-edge") == (0x054C, 0x0DF2)
         assert outputs.resolve_output_vid_pid("native_pad") == (0, 0)
         sources.set_hidapi_ignore_devices([(0x054C, 0x0DF2)])

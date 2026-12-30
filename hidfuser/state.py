@@ -25,3 +25,4 @@ class State:
     rt: float = 0.0   # 0..1
     gyro: tuple = (0.0, 0.0, 0.0)    # rad/s  (SDL standard frame: x=pitch, y=yaw, z=roll)
     accel: tuple = (0.0, 9.80665, 0.0)  # m/s^2  (SDL standard frame: +Y up ~1g at rest)
+    ratchet_active: bool = False

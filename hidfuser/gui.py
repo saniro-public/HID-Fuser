@@ -8,6 +8,7 @@
 """
 from collections import OrderedDict
 import math
+import os
 import threading
 import tkinter as tk
 from tkinter import ttk
@@ -18,6 +19,36 @@ EXTRA_ROUTE_CHOICES = [
     "native", "touchpad", "misc", "rp1", "lp1", "rp2", "lp2",
     "ls", "rs", "lb", "rb", "a", "b", "x", "y", "back", "start", "none",
 ]
+
+RATCHET_BUTTON_CHOICES = OrderedDict([
+    ("L4 / Left Back (M2)", "lp1"),
+    ("R4 / Right Back (M1)", "rp1"),
+    ("L5 / Left Extra (M4)", "lp2"),
+    ("R5 / Right Extra (M3)", "rp2"),
+    ("Extra C", "c"),
+    ("Extra Z", "z"),
+    ("Extra LM (Left Shoulder)", "lm"),
+    ("Extra RM (Right Shoulder)", "rm"),
+    ("Extra Circle", "circle"),
+    ("Touchpad Click", "touchpad"),
+    ("Mic Mute / Share (Misc)", "misc"),
+    ("LB / L1", "lb"),
+    ("RB / R1", "rb"),
+    ("LT / L2", "lt"),
+    ("RT / R2", "rt"),
+    ("L3 / Left Stick Click", "ls"),
+    ("R3 / Right Stick Click", "rs"),
+    ("A / Cross", "a"),
+    ("B / Circle", "b"),
+    ("X / Square", "x"),
+    ("Y / Triangle", "y"),
+    ("Back / Create", "back"),
+    ("Start / Options", "start"),
+    ("D-Pad Up", "up"),
+    ("D-Pad Down", "down"),
+    ("D-Pad Left", "left"),
+    ("D-Pad Right", "right"),
+])
 
 
 def probe_devices():
@@ -189,8 +220,13 @@ def probe_devices():
 
 def run_gui(cfg, cfg_path):
     sources.init()
+    ratcheting_ui = os.environ.get("HIDFUSER_RATCHETING") == "1"
     root = tk.Tk()
-    root.title("HID Fuser — Steam Input & SDL Controller Merger")
+    root.title(
+        "HID Fuser (Ratcheting) — Steam Input & SDL Controller Merger"
+        if ratcheting_ui
+        else "HID Fuser — Steam Input & SDL Controller Merger"
+    )
     root.resizable(True, False)
 
     st = {
@@ -237,6 +273,13 @@ def run_gui(cfg, cfg_path):
     dz_v = tk.StringVar(value=str(cfg.get("deadzone", 0.0)))
     rumble_v = tk.BooleanVar(value=bool(cfg.get("rumble_passthrough", True)))
     hide_v = tk.BooleanVar(value=bool(cfg.get("hide_physical", True)))
+    ratchet_en_v = tk.StringVar(value="Yes" if cfg.get("ratchet_enabled", False) else "No")
+    _r_btn_key = str(cfg.get("ratchet_button") or "lp1").lower()
+    _r_btn_default = next(
+        (lbl for lbl, k in RATCHET_BUTTON_CHOICES.items() if k == _r_btn_key),
+        next(iter(RATCHET_BUTTON_CHOICES.keys())),
+    )
+    ratchet_btn_v = tk.StringVar(value=_r_btn_default)
 
     # Extra / back button routing
     emap_cfg = cfg.get("extra_map", {})
@@ -311,10 +354,10 @@ def run_gui(cfg, cfg_path):
         grid.pack(fill="both", expand=True)
 
         btn_labels = [
-            ("rp1", "Right Back (M1/RB)"),
-            ("lp1", "Left Back (M2/LB)"),
-            ("rp2", "Right Fn / M3"),
-            ("lp2", "Left Fn / M4"),
+            ("rp1", "Right Back (R4/M1)"),
+            ("lp1", "Left Back (L4/M2)"),
+            ("rp2", "Right Extra (R5/M3)"),
+            ("lp2", "Left Extra (L5/M4)"),
             ("c",   "Extra C"),
             ("z",   "Extra Z"),
         ]
@@ -463,13 +506,41 @@ def run_gui(cfg, cfg_path):
     ttk.Entry(g_row, textvariable=dz_v, width=5).pack(side="left", padx=(4, 12))
     ttk.Checkbutton(g_row, text="Rumble to Pad", variable=rumble_v).pack(side="left")
 
+    opt_row = 1
+    if ratcheting_ui:
+        r_row = ttk.Frame(opt_box)
+        r_row.grid(row=opt_row, column=0, sticky="w", pady=(0, 6))
+        ttk.Label(r_row, text="Dedicated ratcheting button:").pack(side="left", padx=(0, 6))
+        ratchet_en_cb = ttk.Combobox(r_row, textvariable=ratchet_en_v, values=("No", "Yes"), width=6, state="readonly")
+        ratchet_en_cb.pack(side="left", padx=(0, 12))
+        ttk.Label(r_row, text="Ratcheting button:").pack(side="left", padx=(0, 6))
+        ratchet_btn_cb = ttk.Combobox(
+            r_row,
+            textvariable=ratchet_btn_v,
+            values=list(RATCHET_BUTTON_CHOICES.keys()),
+            width=26,
+            state="readonly" if ratchet_en_v.get() == "Yes" else "disabled",
+        )
+        ratchet_btn_cb.pack(side="left", padx=(0, 8))
+        ttk.Label(
+            r_row,
+            text="(hold to suppress gyro; button is not sent to game)",
+            foreground="#555555",
+        ).pack(side="left")
+
+        def _update_ratchet_state(*_):
+            ratchet_btn_cb.config(state="readonly" if ratchet_en_v.get() == "Yes" else "disabled")
+
+        ratchet_en_v.trace_add("write", _update_ratchet_state)
+        opt_row += 1
+
     b_row = ttk.Frame(opt_box)
-    b_row.grid(row=1, column=0, sticky="w")
+    b_row.grid(row=opt_row, column=0, sticky="w")
     route_labels = [
-        ("rp1", "Right Back (M1/RB):"),
-        ("lp1", "Left Back (M2/LB):"),
-        ("rp2", "Right Fn/M3:"),
-        ("lp2", "Left Fn/M4:"),
+        ("rp1", "Right Back (R4/M1):"),
+        ("lp1", "Left Back (L4/M2):"),
+        ("rp2", "Right Extra (R5/M3):"),
+        ("lp2", "Left Extra (L5/M4):"),
         ("c",   "Extra C:"),
         ("z",   "Extra Z:"),
     ]
@@ -481,7 +552,7 @@ def run_gui(cfg, cfg_path):
         )
 
     h_row = ttk.Frame(opt_box)
-    h_row.grid(row=2, column=0, sticky="w", pady=(6, 0))
+    h_row.grid(row=opt_row + 1, column=0, sticky="w", pady=(6, 0))
     ttk.Checkbutton(h_row, text="Hide physical pads (HidHide)", variable=hide_v).pack(side="left", padx=(0, 10))
     ttk.Label(
         h_row,
@@ -491,9 +562,9 @@ def run_gui(cfg, cfg_path):
 
     ttk.Label(
         opt_box,
-        text="Tip: 'native' sends real DualSense Edge Back Paddles (RB/LB) & Fn Buttons (FR/FL), or real Vader 5 Pro M1-M4, directly to Steam Input.",
+        text="Tip: 'native' sends real DualSense Edge L4/R4/L5/R5, or real Vader 5 Pro M1-M4, directly to Steam Input.",
         foreground="#555555",
-    ).grid(row=3, column=0, sticky="w", pady=(4, 0))
+    ).grid(row=opt_row + 2, column=0, sticky="w", pady=(4, 0))
 
     # ── 3. Action Bar & Live Fused Monitor ──
     bar = ttk.Frame(main)
@@ -723,6 +794,8 @@ def run_gui(cfg, cfg_path):
         r2d = 180.0 / math.pi
         gx, gy, gz = s.gyro[0] * r2d, s.gyro[1] * r2d, s.gyro[2] * r2d
         gyro_txt = "Gyro (deg/s): Pitch %+6.1f | Yaw %+6.1f | Roll %+6.1f" % (gx, gy, gz)
+        if getattr(s, "ratchet_active", False):
+            gyro_txt += "  [RATCHET - GYRO OFF]"
         st["latest_preview"] = (btns_txt, axes_txt, gyro_txt)
 
     def _sync_gyro_cfg():
@@ -818,6 +891,11 @@ def run_gui(cfg, cfg_path):
         cfg["extra_map"] = {k: v.get() for k, v in extra_vars.items()}
         cfg["rumble_passthrough"] = bool(rumble_v.get())
         cfg["hide_physical"] = bool(hide_v.get())
+        if ratcheting_ui:
+            cfg["ratchet_enabled"] = (ratchet_en_v.get() == "Yes")
+            cfg["ratchet_button"] = RATCHET_BUTTON_CHOICES.get(ratchet_btn_v.get(), "lp1")
+        else:
+            cfg["ratchet_enabled"] = False
         config.save(cfg, cfg_path)
 
         status_v.set("Starting virtual output (%s)..." % out_v.get())

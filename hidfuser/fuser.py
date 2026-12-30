@@ -510,6 +510,24 @@ class Fuser:
         """Return a snapshot list of monotonic perf_counter_ns timestamps for each output send()."""
         return list(self._send_ts_ns)
 
+    @staticmethod
+    def _consume_ratchet_button(s: State, btn_key: str) -> bool:
+        """Check if the dedicated ratcheting button is pressed and suppress it from the virtual output."""
+        if not btn_key:
+            return False
+        if btn_key == "lt":
+            active = s.lt > 0.25
+            s.lt = 0.0
+            return active
+        if btn_key == "rt":
+            active = s.rt > 0.25
+            s.rt = 0.0
+            return active
+        if s.buttons.get(btn_key):
+            s.buttons[btn_key] = False
+            return True
+        return False
+
     def _apply_extra_map(self, s: State):
         emap = self.cfg.get("extra_map") or {}
         native_extras = self.out.supports_native_flydigi_extras
@@ -708,6 +726,10 @@ class Fuser:
             period = 1.0 / rate
             dz = float(self.cfg.get("deadzone", 0.0))
             rumble_on = bool(self.cfg.get("rumble_passthrough", True))
+            ratchet_on = bool(self.cfg.get("ratchet_enabled", False))
+            ratchet_btn = str(self.cfg.get("ratchet_button") or "").lower()
+            if not ratchet_btn:
+                ratchet_on = False
             if rumble_on:
                 self._rumble_evt.clear()
                 with self._rumble_lock:
@@ -788,6 +810,10 @@ class Fuser:
                             if val and k in s.buttons:
                                 s.buttons[k] = True
 
+                ratchet_active = False
+                if ratchet_on and ratchet_btn in EXTRA_KEYS:
+                    ratchet_active = self._consume_ratchet_button(s, ratchet_btn)
+
                 self._apply_extra_map(s)
 
                 if self.gyro is not None:
@@ -832,6 +858,12 @@ class Fuser:
                                 s.rt = grt
                         except Exception:
                             pass
+
+                if ratchet_on and ratchet_btn not in EXTRA_KEYS:
+                    ratchet_active = self._consume_ratchet_button(s, ratchet_btn)
+                s.ratchet_active = ratchet_active
+                if ratchet_active:
+                    s.gyro = (0.0, 0.0, 0.0)
 
                 self._maybe_finish_gyro_cal()
 

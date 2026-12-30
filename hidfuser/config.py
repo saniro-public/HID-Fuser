@@ -59,6 +59,8 @@ DEFAULT = {
     "hide_physical": True,
     "deadzone": 0.0,
     "rate_hz": 1000,
+    "ratchet_enabled": False,
+    "ratchet_button": "lp1",
 }
 
 
