@@ -371,6 +371,8 @@ public static unsafe class Exports
             .Type(src.Type)
             .Connection(src.Connection)
             .InputReportSize(src.InputReportSize > 0 ? src.InputReportSize : 64)
+            .HidVersionNumber(0x0100)
+            .TriggerButtons(new[] { 6, 7 })
             .DeviceModelFrom(isEdge ? "sony-dualsense-edge" : "sony-dualsense");
         if (!string.IsNullOrEmpty(src.DescriptorHex))
             b.DescriptorHex(src.DescriptorHex);
@@ -838,6 +840,26 @@ public static unsafe class Exports
         return b;
     }
 
+    // On DualSense Edge (0x0DF2), bytes 49..52 carry activeProfile (0x80 = normal mode)
+    // and trigger/stick-module status (0x00, 0x00, 0x00); writing a spinning counter there
+    // corrupts activeProfile and raises stick-module-lost flags on native readers.
+    private static void FillSonyTrailer(byte[] r, bool isEdge, uint ticks)
+    {
+        if (isEdge)
+        {
+            r[49] = 0x80;
+            r[50] = 0x00;
+            r[51] = 0x00;
+            r[52] = 0x00;
+        }
+        else
+        {
+            PutU32(r, 49, unchecked(ticks + 6000u));
+        }
+        r[53] = 0x2A; // battery 100%, state Full
+        r[54] = 0x18; // USB data + power present
+    }
+
     // Builds a hardware-faithful 64-byte DualSense (Edge) USB input report 0x01 and submits it
     // through the extended-report path (no inputDefaults clobbering).
     private static void SubmitSony(CtrlSlot s, uint m, byte hat,
@@ -906,9 +928,7 @@ public static unsafe class Exports
         if (tp) { r[34] = 960 & 0xFF; r[35] = (byte)(((960 >> 8) & 0x0F) | ((540 & 0x0F) << 4)); r[36] = (byte)(540 >> 4); }
         r[37] = 0x80;
         r[42] = 0x09; r[43] = 0x09;
-        PutU32(r, 49, unchecked(ticks + 6000u));
-        r[53] = 0x2A; // battery 100%, state Full
-        r[54] = 0x08; // USB cable present
+        FillSonyTrailer(r, s.IsEdge, ticks);
 
         ulong x = s.Noise;
         x ^= x >> 12; x ^= x << 25; x ^= x >> 27; s.Noise = x;
@@ -1159,6 +1179,24 @@ public static unsafe class Exports
                     EncodeSonyEdgeExtraBits(1u << 16) != 0x80)
                 {
                     SetError("EncodeSonyEdgeExtraBits L4/R4/L5/R5 mapping check failed");
+                    return -1;
+                }
+
+                var edgeRpt = new byte[64];
+                FillSonyTrailer(edgeRpt, isEdge: true, ticks: 0x12345678u);
+                if (edgeRpt[49] != 0x80 || edgeRpt[50] != 0x00 || edgeRpt[51] != 0x00 || edgeRpt[52] != 0x00 ||
+                    edgeRpt[53] != 0x2A || edgeRpt[54] != 0x18)
+                {
+                    SetError($"FillSonyTrailer Edge fail: {edgeRpt[49]:X2} {edgeRpt[50]:X2} {edgeRpt[51]:X2} {edgeRpt[52]:X2} {edgeRpt[53]:X2} {edgeRpt[54]:X2}");
+                    return -1;
+                }
+
+                var stdRpt = new byte[64];
+                FillSonyTrailer(stdRpt, isEdge: false, ticks: 1000u);
+                uint stdT2 = (uint)(stdRpt[49] | (stdRpt[50] << 8) | (stdRpt[51] << 16) | (stdRpt[52] << 24));
+                if (stdT2 != 7000u || stdRpt[53] != 0x2A || stdRpt[54] != 0x18)
+                {
+                    SetError($"FillSonyTrailer DS5 fail: timer2={stdT2} status={stdRpt[53]:X2} {stdRpt[54]:X2}");
                     return -1;
                 }
 
