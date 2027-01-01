@@ -51,7 +51,6 @@ public static unsafe class Exports
         public bool SonyHasTicks;
         public byte SonyTpId;
         public bool SonyTpWasDown;
-        public ulong Noise = 0x9E3779B97F4A7C15UL;
         public readonly Stopwatch Clock = Stopwatch.StartNew();
         public long Frames;
         public long HostOutputs;
@@ -189,7 +188,7 @@ public static unsafe class Exports
 
                 foreach (var p in s_ctx.AllProfiles)
                 {
-                    if (p.RequiresUsbipBackend) continue;
+                    if (p.RequiresUsbipBackend && !IsSonyCompositeProfile(p.Id)) continue;
                     if (p.Type != "gamepad" && p.Type != "joystick") continue;
                     AddRow(p.Id, p.Name, p.Vendor, p.VendorId, p.ProductId, p.Connection, p.Type);
                 }
@@ -314,16 +313,12 @@ public static unsafe class Exports
         slot.Controller.OutputReceived += (_, pkt) =>
         {
             Interlocked.Increment(ref slot.HostOutputs);
-            if (slot.Mode == MODE_SONY && pkt.Source == HMOutputSource.HidOutput && pkt.Data.Length >= 4)
+            if (slot.Mode == MODE_SONY && pkt.Source == HMOutputSource.HidOutput
+                && ParseSonyOutputRumble(pkt.ReportId, pkt.Data.Span, out ushort rh, out ushort rl))
             {
-                var sd = pkt.Data.Span;
-                int o = (sd.Length >= 5 && sd[0] == 0x02) ? 1 : 0;
-                if ((sd[o] & 0x03) != 0)
-                {
-                    slot.RumbleHigh = (ushort)(sd[o + 2] * 257);
-                    slot.RumbleLow  = (ushort)(sd[o + 3] * 257);
-                    slot.RumbleDirty = 1;
-                }
+                slot.RumbleHigh = rh;
+                slot.RumbleLow  = rl;
+                slot.RumbleDirty = 1;
             }
             if (pkt.Source == HMOutputSource.XInput && pkt.Data.Length >= 4)
             {
@@ -351,9 +346,33 @@ public static unsafe class Exports
         };
     }
 
+    private static bool IsSonyEdgeProfile(string id) =>
+        string.Equals(id, "dualsense-edge", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(id, "dualsense-edge-composite", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsSonyCompositeProfile(string id) =>
+        string.Equals(id, "dualsense-edge-composite", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(id, "dualsense-composite", StringComparison.OrdinalIgnoreCase);
+
     private static int ModeForProfile(string id) =>
-        (string.Equals(id, "dualsense-edge", StringComparison.OrdinalIgnoreCase) ||
-         string.Equals(id, "dualsense", StringComparison.OrdinalIgnoreCase)) ? MODE_SONY : MODE_STANDARD;
+        (IsSonyEdgeProfile(id) ||
+         string.Equals(id, "dualsense", StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(id, "dualsense-composite", StringComparison.OrdinalIgnoreCase)) ? MODE_SONY : MODE_STANDARD;
+
+    // HIDMaestro's driver strips the Report ID byte into pkt.ReportId before publishing pkt.Data,
+    // so payload[0] is valid_flag0, payload[2] is rightMotor, and payload[3] is leftMotor.
+    private static bool ParseSonyOutputRumble(byte reportId, ReadOnlySpan<byte> payload, out ushort rumbleHigh, out ushort rumbleLow)
+    {
+        rumbleHigh = 0;
+        rumbleLow = 0;
+        if (reportId != 0x02 || payload.Length < 4)
+            return false;
+        if ((payload[0] & 0x03) == 0)
+            return false;
+        rumbleHigh = (ushort)(payload[2] * 257);
+        rumbleLow  = (ushort)(payload[3] * 257);
+        return true;
+    }
 
     // Rebuild Sony profiles without catalog `stream` so HIDMaestro does not spawn HMIdleFrames,
     // which would repeat raw SubmitSony frames verbatim with duplicate SensorTimestamp ticks.
@@ -390,7 +409,7 @@ public static unsafe class Exports
             try { HMContext.RemoveAllVirtualControllers(preserveInstall: true); } catch { }
         }
         bool sonyDirect = false;
-        if (mode == MODE_SONY)
+        if (mode == MODE_SONY && !profile.RequiresUsbipBackend)
         {
             try
             {
@@ -410,7 +429,7 @@ public static unsafe class Exports
             Mode = mode,
             FlydigiDeviceId = flydigiDeviceId,
         };
-        slot.IsEdge = string.Equals(profile.Id, "dualsense-edge", StringComparison.OrdinalIgnoreCase);
+        slot.IsEdge = IsSonyEdgeProfile(profile.Id);
         slot.SonyDirect = sonyDirect;
         AttachOutputHandlers(slot);
         if (mode == MODE_SONY)
@@ -608,6 +627,8 @@ public static unsafe class Exports
             sb.Append($",\"inputReportSize\":{p.InputReportSize}");
             sb.Append($",\"frames\":{Interlocked.Read(ref slot.Frames)}");
             sb.Append($",\"hostOutputs\":{Interlocked.Read(ref slot.HostOutputs)}");
+            string backendStr = slot.Controller.Backend == HMBackend.Usbip ? "usbip" : "umdf2";
+            sb.Append(",\"backend\":"); AppendJsonEscaped(sb, backendStr);
             sb.Append($",\"sonyDirect\":{(slot.SonyDirect ? "true" : "false")}");
             sb.Append("}");
             return ReplaceUtf8Buf(ref s_infoJsonPtr, sb.ToString());
@@ -927,13 +948,8 @@ public static unsafe class Exports
         r[33] = (byte)((tp ? 0x00 : 0x80) | s.SonyTpId);
         if (tp) { r[34] = 960 & 0xFF; r[35] = (byte)(((960 >> 8) & 0x0F) | ((540 & 0x0F) << 4)); r[36] = (byte)(540 >> 4); }
         r[37] = 0x80;
-        r[42] = 0x09; r[43] = 0x09;
+        if (s.SonyDirect) { r[42] = 0x09; r[43] = 0x09; }
         FillSonyTrailer(r, s.IsEdge, ticks);
-
-        ulong x = s.Noise;
-        x ^= x >> 12; x ^= x << 25; x ^= x >> 27; s.Noise = x;
-        ulong n = unchecked(x * 0x2545F4914F6CDD1DUL) | 1UL;
-        for (int i = 0; i < 8; i++) r[56 + i] = (byte)(n >> (8 * i));
 
         s.Controller.SubmitRawExtendedReport(r);
         Interlocked.Increment(ref s.Frames);
@@ -1130,6 +1146,21 @@ public static unsafe class Exports
                     }
                 }
 
+                foreach (var (cid, expectedPid) in new[] { ("dualsense-edge-composite", (ushort)0x0DF2), ("dualsense-composite", (ushort)0x0CE6) })
+                {
+                    var cp = s_ctx.GetProfile(cid);
+                    if (cp == null)
+                    {
+                        SetError($"Composite profile '{cid}' not found in catalog");
+                        return -1;
+                    }
+                    if (!cp.RequiresUsbipBackend || cp.VendorId != 0x054C || cp.ProductId != expectedPid)
+                    {
+                        SetError($"Composite profile '{cid}' mismatch: usbip={cp.RequiresUsbipBackend} {cp.VendorId:X4}:{cp.ProductId:X4}");
+                        return -1;
+                    }
+                }
+
                 const ulong freq = 10_000_000UL;
                 uint last = 0;
                 bool has = false;
@@ -1197,6 +1228,29 @@ public static unsafe class Exports
                 if (stdT2 != 7000u || stdRpt[53] != 0x2A || stdRpt[54] != 0x18)
                 {
                     SetError($"FillSonyTrailer DS5 fail: timer2={stdT2} status={stdRpt[53]:X2} {stdRpt[54]:X2}");
+                    return -1;
+                }
+
+                if (!ParseSonyOutputRumble(0x02, stackalloc byte[] { 0x02, 0x15, 0x00, 0x00, 0x7F }, out ushort rh1, out ushort rl1)
+                    || rh1 != 0 || rl1 != 0)
+                {
+                    SetError($"ParseSonyOutputRumble flag0=0x02 fail: rh={rh1} rl={rl1}");
+                    return -1;
+                }
+                if (!ParseSonyOutputRumble(0x02, stackalloc byte[] { 0x03, 0x00, 0x40, 0x80, 0x7F }, out ushort rh2, out ushort rl2)
+                    || rh2 != (ushort)(0x40 * 257) || rl2 != (ushort)(0x80 * 257))
+                {
+                    SetError($"ParseSonyOutputRumble flag0=0x03 fail: rh={rh2} rl={rl2}");
+                    return -1;
+                }
+                if (ParseSonyOutputRumble(0x02, stackalloc byte[] { 0x00, 0x15, 0xAA, 0xBB, 0x7F }, out _, out _))
+                {
+                    SetError("ParseSonyOutputRumble flag0=0x00 should return false");
+                    return -1;
+                }
+                if (ParseSonyOutputRumble(0x05, stackalloc byte[] { 0x03, 0x00, 0x40, 0x80 }, out _, out _))
+                {
+                    SetError("ParseSonyOutputRumble reportId=0x05 should return false");
                     return -1;
                 }
 

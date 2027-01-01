@@ -58,8 +58,10 @@ _HAT_MAP = {
 
 # Curated emulated controller presets shown in the output dropdown
 PRESET_OUTPUTS = OrderedDict([
-    ("dualsense-edge",      "DualSense Edge (PS5) [Gyro + Back Buttons + Fn]"),
-    ("dualsense",           "DualSense (PS5) [Gyro + Touchpad]"),
+    ("dualsense-edge",           "DualSense Edge (PS5) [Gyro + Back Buttons + Fn]"),
+    ("dualsense-edge-composite", "DualSense Edge USB Full (PS5) [Native Games / CoD / HD Haptics]"),
+    ("dualsense",                "DualSense (PS5) [Gyro + Touchpad]"),
+    ("dualsense-composite",      "DualSense USB Full (PS5) [Native Games / CoD / HD Haptics]"),
     ("switch-pro-usb",      "Nintendo Switch Pro Controller [Gyro]"),
     ("dualshock-4-v2",      "DualShock 4 v2 (PS4) [Gyro + Touchpad]"),
     ("sinput",              "SInput / OpenPuck [Gyro + 4 Paddles]"),
@@ -403,8 +405,10 @@ def normalize_output_key(key):
 
 
 _PRESET_VID_PIDS = {
-    "dualsense-edge":      (0x054C, 0x0DF2),
-    "dualsense":           (0x054C, 0x0CE6),
+    "dualsense-edge":           (0x054C, 0x0DF2),
+    "dualsense-edge-composite": (0x054C, 0x0DF2),
+    "dualsense":                (0x054C, 0x0CE6),
+    "dualsense-composite":      (0x054C, 0x0CE6),
     "dualshock-4-v2":      (0x054C, 0x09CC),
     "switch-pro-usb":      (0x057E, 0x2009),
     "sinput":              (0x2E8A, 0x10C6),
@@ -528,7 +532,8 @@ class MaestroOutput:
         frames = i.get("frames", 0)
         host_out = i.get("hostOutputs", 0)
         if self.mode == "sony-ds5-usb":
-            sony_mode = "direct" if i.get("sonyDirect") else "stream-fallback"
+            backend = i.get("backend") or "umdf2"
+            sony_mode = "umdf2-direct" if i.get("sonyDirect") else backend
             txt = "%s | frames %d, host output pkts %d (%s)" % (self.profile_id, frames, host_out, sony_mode)
         else:
             txt = "%s | frames %d, host output pkts %d" % (self.profile_id, frames, host_out)

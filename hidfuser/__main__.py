@@ -32,7 +32,11 @@ def main():
         n_prof = outputs.init_bridge(install_driver=False)
         catalog = outputs.list_catalog_profiles()
         ids = {p["id"] for p in catalog}
-        for req in ("dualsense-edge", "dualsense", "switch-pro-usb", "dualshock-4-v2", "sinput", "flydigi-vader-5-pro", "xbox-360-wired"):
+        for req in (
+            "dualsense-edge", "dualsense-edge-composite",
+            "dualsense", "dualsense-composite",
+            "switch-pro-usb", "dualshock-4-v2", "sinput", "flydigi-vader-5-pro", "xbox-360-wired",
+        ):
             if req not in ids:
                 raise RuntimeError("Missing expected profile in HmBridge: %s" % req)
         t("hmbridge ok (%d embedded, %d catalog)" % (n_prof, len(catalog)))
@@ -43,6 +47,7 @@ def main():
         assert drivers._parse_wide_multi(drivers._encode_wide_multi(["a", "b"])) == ["a", "b"]
         assert not drivers._is_virtual_marker("HID\\VID_3537&PID_10C6&IG_00\\7&1234")
         assert drivers._is_virtual_marker("SWD\\HIDMAESTRO\\HM_0001")
+        assert drivers._is_virtual_marker("ROOT\\USBIP_WIN2\\0000")
         t("hidhide checks ok")
         ws = outputs.list_win_sensors()
         assert isinstance(ws, list)
@@ -171,6 +176,8 @@ def main():
         rs.lt = 0.1
         assert not Fuser._consume_ratchet_button(rs, "lt") and rs.lt == 0.0
         assert outputs.resolve_output_vid_pid("dualsense-edge") == (0x054C, 0x0DF2)
+        assert outputs.resolve_output_vid_pid("dualsense-edge-composite") == (0x054C, 0x0DF2)
+        assert outputs.resolve_output_vid_pid("dualsense-composite") == (0x054C, 0x0CE6)
         assert outputs.resolve_output_vid_pid("native_pad") == (0, 0)
         sources.set_hidapi_ignore_devices([(0x054C, 0x0DF2)])
         sources.set_hidapi_ignore_devices([])

@@ -23,7 +23,7 @@ jobs:
           $sdlDll = Get-ChildItem -Path "build_tmp/sdl3" -Recurse -Filter "SDL3.dll" | Select-Object -First 1
           if (-not $sdlDll) { throw "SDL3.dll not found in downloaded archive" }
           Copy-Item $sdlDll.FullName "drivers/SDL3.dll"
-          Invoke-WebRequest -Uri "https://github.com/hifihedgehog/HIDMaestro/releases/download/v2.4.2/HIDMaestro-v2.4.2.zip" -OutFile "build_tmp/hm.zip"
+          Invoke-WebRequest -Uri "https://github.com/hifihedgehog/HIDMaestro/releases/download/v2.4.5/HIDMaestro-v2.4.5.zip" -OutFile "build_tmp/hm.zip"
           Expand-Archive -Path "build_tmp/hm.zip" -DestinationPath "build_tmp/hm" -Force
           Copy-Item "build_tmp/hm/HIDMaestro.Core.dll" "drivers/HIDMaestro.Core.dll"
 

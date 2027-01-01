@@ -191,7 +191,7 @@ class Fuser:
                 self._rumble_pending = None
             if rum is None or self.stop_evt.is_set():
                 continue
-            if rum == (0, 0, 0, 0) and last_sent == (0, 0, 0, 0):
+            if rum == last_sent:
                 continue
             wait_s = 0.015 - (time.perf_counter() - last_t)
             if wait_s > 0.0:
@@ -201,7 +201,7 @@ class Fuser:
                     if self._rumble_pending is not None:
                         rum = self._rumble_pending
                         self._rumble_pending = None
-                if rum == (0, 0, 0, 0) and last_sent == (0, 0, 0, 0):
+                if rum == last_sent:
                     continue
             pad = self.pad
             if pad is None:
