@@ -2,11 +2,96 @@
 into a single virtual HID output (DualSense Edge, Switch Pro, or cloned native Pad/Gyro HID)."""
 from collections import deque
 import ctypes
+import os
 import sys
 import threading
 import time
 from . import drivers, outputs, sources
 from .state import State
+
+_HWND_BROADCAST = 0xFFFF
+_WM_DEVICECHANGE = 0x0219
+_DBT_DEVNODES_CHANGED = 0x0007
+
+
+def _get_window_pid(hwnd):
+    if sys.platform != "win32" or not hwnd:
+        return 0
+    try:
+        pid = ctypes.c_uint32(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
+def _get_foreground_pid():
+    if sys.platform != "win32":
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetForegroundWindow.restype = ctypes.c_void_p
+        return _get_window_pid(user32.GetForegroundWindow())
+    except Exception:
+        return 0
+
+
+def _get_shell_pid():
+    if sys.platform != "win32":
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetShellWindow.restype = ctypes.c_void_p
+        return _get_window_pid(user32.GetShellWindow())
+    except Exception:
+        return 0
+
+
+def _broadcast_device_change():
+    """Send an async non-blocking DBT_DEVNODES_CHANGED broadcast so games re-scan controllers."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        user32.SendNotifyMessageW.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_size_t, ctypes.c_ssize_t,
+        ]
+        user32.SendNotifyMessageW.restype = ctypes.c_int
+        return bool(user32.SendNotifyMessageW(
+            ctypes.c_void_p(_HWND_BROADCAST), _WM_DEVICECHANGE, _DBT_DEVNODES_CHANGED, 0
+        ))
+    except Exception:
+        return False
+
+
+class _ForegroundGameNudger:
+    """Schedules one-shot device-change nudges shortly after a newly launched process takes focus."""
+
+    def __init__(self, ignore_pids=(), delays=(2.5, 6.0)):
+        self._base_ignore = {int(p) for p in ignore_pids if p}
+        self._seen = set(self._base_ignore)
+        self._delays = tuple(float(d) for d in delays)
+        self._pending = []
+
+    def step(self, now, fg_pid):
+        fg_pid = int(fg_pid or 0)
+        if fg_pid > 0 and fg_pid not in self._seen:
+            if len(self._seen) > 256:
+                self._seen = set(self._base_ignore)
+            self._seen.add(fg_pid)
+            for d in self._delays:
+                self._pending.append((now + d, fg_pid))
+        fire = False
+        remaining = []
+        for due, pid in self._pending:
+            if now >= due:
+                if pid == fg_pid:
+                    fire = True
+            else:
+                remaining.append((due, pid))
+        self._pending = remaining
+        return fire
+
 
 EXTRA_KEYS = ("rp1", "lp1", "rp2", "lp2", "c", "z")
 
@@ -170,6 +255,28 @@ class Fuser:
         self._rumble_evt = threading.Event()
         self._rumble_pending = None
         self._rumble_thread = None
+        self._replug_out_evt = threading.Event()
+
+    def request_replug_output(self):
+        self._replug_out_evt.set()
+
+    def _replug_output(self, s: State):
+        old = self.out
+        self.out = None
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        if self.stop_evt.wait(0.25):
+            return
+        try:
+            self._open_output()
+            self.out.prime(s)
+            _broadcast_device_change()
+            self.log("Replugged virtual output: %s" % self.out.display_name)
+        except Exception as e:
+            self.log("Replug output failed: %s" % e)
 
     def _queue_rumble(self, rum):
         with self._rumble_lock:
@@ -716,6 +823,9 @@ class Fuser:
             # 4. Create virtual fused controller
             self._open_output()
             self.out.prime(State())
+            nudger = _ForegroundGameNudger(
+                ignore_pids=(os.getpid(), _get_shell_pid(), _get_foreground_pid())
+            )
             extra_txt = (" | Extra: %s" % self.extra.name) if self.extra is not None else ""
             self.log(
                 "Active — Pad: %s | Gyro: %s%s | Output: %s | %s"
@@ -791,6 +901,13 @@ class Fuser:
                         sources.pump_fast()
                     sources.flush_events()
                     self._try_reconnect_inputs(s)
+                    if self._replug_out_evt.is_set():
+                        self._replug_out_evt.clear()
+                        self._replug_output(s)
+                        if self.stop_evt.is_set() or self.out is None:
+                            break
+                    if nudger.step(t0, _get_foreground_pid()):
+                        _broadcast_device_change()
                 prev_sdl_ms = (time.perf_counter() - t_sdl_0) * 1000.0
 
                 gip_read_ok = False

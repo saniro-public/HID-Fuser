@@ -33,8 +33,8 @@ def main():
         catalog = outputs.list_catalog_profiles()
         ids = {p["id"] for p in catalog}
         for req in (
-            "dualsense-edge", "dualsense-edge-composite",
-            "dualsense", "dualsense-composite",
+            "dualsense-edge", "dualsense-edge-composite", "dualsense-edge-usbip",
+            "dualsense", "dualsense-composite", "dualsense-usbip",
             "switch-pro-usb", "dualshock-4-v2", "sinput", "flydigi-vader-5-pro", "xbox-360-wired",
         ):
             if req not in ids:
@@ -177,8 +177,22 @@ def main():
         assert not Fuser._consume_ratchet_button(rs, "lt") and rs.lt == 0.0
         assert outputs.resolve_output_vid_pid("dualsense-edge") == (0x054C, 0x0DF2)
         assert outputs.resolve_output_vid_pid("dualsense-edge-composite") == (0x054C, 0x0DF2)
+        assert outputs.resolve_output_vid_pid("dualsense-edge-usbip") == (0x054C, 0x0DF2)
         assert outputs.resolve_output_vid_pid("dualsense-composite") == (0x054C, 0x0CE6)
+        assert outputs.resolve_output_vid_pid("dualsense-usbip") == (0x054C, 0x0CE6)
         assert outputs.resolve_output_vid_pid("native_pad") == (0, 0)
+        from .fuser import _ForegroundGameNudger
+        ng = _ForegroundGameNudger(ignore_pids=(100, 200))
+        assert not ng.step(0.0, 100)
+        assert not ng.step(10.0, 200)
+        assert not ng.step(10.0, 9999)
+        assert not ng.step(11.0, 9999)
+        assert ng.step(12.6, 9999)
+        assert not ng.step(14.0, 9999)
+        assert ng.step(16.1, 9999)
+        assert not ng.step(30.0, 9999)
+        assert not ng.step(40.0, 8888)
+        assert not ng.step(42.6, 1234)  # unfocused game should not fire nudge
         sources.set_hidapi_ignore_devices([(0x054C, 0x0DF2)])
         sources.set_hidapi_ignore_devices([])
         from .fuser import _WinWaitTimer

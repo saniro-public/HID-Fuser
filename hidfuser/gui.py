@@ -1076,9 +1076,18 @@ def run_gui(cfg, cfg_path):
         refresh()
         status_v.set(msg)
 
+    def replug_output():
+        fu = st["fuser"]
+        if fu is None:
+            status_v.set("Start fusing first to replug the virtual output.")
+            return
+        fu.request_replug_output()
+        status_v.set("Replugging virtual controller so the active game detects it...")
+
     ttk.Button(bar, text="Refresh Devices", command=refresh).pack(side="left", padx=6)
     ttk.Button(bar, text="Start Fusing", command=start).pack(side="left", padx=6)
     ttk.Button(bar, text="Stop", command=stop).pack(side="left", padx=6)
+    ttk.Button(bar, text="Replug Output", command=replug_output).pack(side="left", padx=6)
     cal_btn = ttk.Button(bar, text="Calibrate Gyro", command=calibrate_gyro)
     cal_btn.pack(side="left", padx=6)
     ttk.Button(bar, text="Checkrate", command=toggle_checkrate).pack(side="left", padx=6)

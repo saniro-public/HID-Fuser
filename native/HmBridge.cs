@@ -185,6 +185,8 @@ public static unsafe class Exports
 
                 AddRow("flydigi-vader-5-pro", "Flydigi Vader 5 Pro", "Flydigi", 0x37D7, 0x2401, "usb", "gamepad");
                 AddRow("flydigi-apex-5", "Flydigi Apex 5", "Flydigi", 0x37D7, 0x2501, "usb", "gamepad");
+                AddRow("dualsense-edge-usbip", "DualSense Edge USB (No Audio)", "Sony", 0x054C, 0x0DF2, "usb", "gamepad");
+                AddRow("dualsense-usbip", "DualSense USB (No Audio)", "Sony", 0x054C, 0x0CE6, "usb", "gamepad");
 
                 foreach (var p in s_ctx.AllProfiles)
                 {
@@ -348,7 +350,8 @@ public static unsafe class Exports
 
     private static bool IsSonyEdgeProfile(string id) =>
         string.Equals(id, "dualsense-edge", StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(id, "dualsense-edge-composite", StringComparison.OrdinalIgnoreCase);
+        string.Equals(id, "dualsense-edge-composite", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(id, "dualsense-edge-usbip", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsSonyCompositeProfile(string id) =>
         string.Equals(id, "dualsense-edge-composite", StringComparison.OrdinalIgnoreCase) ||
@@ -357,7 +360,8 @@ public static unsafe class Exports
     private static int ModeForProfile(string id) =>
         (IsSonyEdgeProfile(id) ||
          string.Equals(id, "dualsense", StringComparison.OrdinalIgnoreCase) ||
-         string.Equals(id, "dualsense-composite", StringComparison.OrdinalIgnoreCase)) ? MODE_SONY : MODE_STANDARD;
+         string.Equals(id, "dualsense-composite", StringComparison.OrdinalIgnoreCase) ||
+         string.Equals(id, "dualsense-usbip", StringComparison.OrdinalIgnoreCase)) ? MODE_SONY : MODE_STANDARD;
 
     // HIDMaestro's driver strips the Report ID byte into pkt.ReportId before publishing pkt.Data,
     // so payload[0] is valid_flag0, payload[2] is rightMotor, and payload[3] is leftMotor.
@@ -402,14 +406,15 @@ public static unsafe class Exports
         return b.Build();
     }
 
-    private static int RegisterSlot(HMProfile profile, int mode, byte flydigiDeviceId = 130)
+    private static int RegisterSlot(HMProfile profile, int mode, byte flydigiDeviceId = 130, HMBackend backend = HMBackend.Auto)
     {
         if (s_slots.Count == 0)
         {
             try { HMContext.RemoveAllVirtualControllers(preserveInstall: true); } catch { }
         }
+        bool useUsbip = backend == HMBackend.Usbip || profile.RequiresUsbipBackend;
         bool sonyDirect = false;
-        if (mode == MODE_SONY && !profile.RequiresUsbipBackend)
+        if (mode == MODE_SONY && !useUsbip)
         {
             try
             {
@@ -421,7 +426,9 @@ public static unsafe class Exports
                 SetError($"BuildSonyDirectProfile fallback: {ex.GetType().Name}: {ex.Message}");
             }
         }
-        var ctrl = s_ctx!.CreateController(profile);
+        var ctrl = backend == HMBackend.Auto
+            ? s_ctx!.CreateController(profile)
+            : s_ctx!.CreateController(profile, null, backend);
         var slot = new CtrlSlot
         {
             Controller = ctrl,
@@ -464,6 +471,18 @@ public static unsafe class Exports
                 {
                     var p = BuildFlydigiV2Profile("flydigi-apex-5", "Flydigi Apex 5", 0x2501);
                     return RegisterSlot(p, MODE_FLYDIGI_V2, 128);
+                }
+                if (string.Equals(id, "dualsense-edge-usbip", StringComparison.OrdinalIgnoreCase))
+                {
+                    var p = s_ctx.GetProfile("dualsense-edge");
+                    if (p == null) { SetError("Profile 'dualsense-edge' not found"); return -1; }
+                    return RegisterSlot(p, MODE_SONY, backend: HMBackend.Usbip);
+                }
+                if (string.Equals(id, "dualsense-usbip", StringComparison.OrdinalIgnoreCase))
+                {
+                    var p = s_ctx.GetProfile("dualsense");
+                    if (p == null) { SetError("Profile 'dualsense' not found"); return -1; }
+                    return RegisterSlot(p, MODE_SONY, backend: HMBackend.Usbip);
                 }
 
                 var prof = s_ctx.GetProfile(id);
@@ -1159,6 +1178,14 @@ public static unsafe class Exports
                         SetError($"Composite profile '{cid}' mismatch: usbip={cp.RequiresUsbipBackend} {cp.VendorId:X4}:{cp.ProductId:X4}");
                         return -1;
                     }
+                }
+
+                if (!IsSonyEdgeProfile("dualsense-edge-usbip") ||
+                    ModeForProfile("dualsense-edge-usbip") != MODE_SONY ||
+                    ModeForProfile("dualsense-usbip") != MODE_SONY)
+                {
+                    SetError("USB/IP no-audio DualSense profile helper check failed");
+                    return -1;
                 }
 
                 const ulong freq = 10_000_000UL;
